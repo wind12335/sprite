@@ -125,6 +125,10 @@ def strip_mentions(text: str) -> str:
 _lock_handles = []  # 持有文件描述符，直到进程结束才释放 flock。
 
 
+class LockBusy(RuntimeError):
+    """锁被其他任务占用。带友好说明，调用方可据此给出准确指引而非泛化的'检查配置'。"""
+
+
 def acquire_lock(name: str = "sprite") -> None:
     """独占文件锁：防止双开导致重复发布。不同入口可用不同 name 互不阻塞。"""
     if name in ("qq", "sprite"):
@@ -143,9 +147,11 @@ def acquire_lock(name: str = "sprite") -> None:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.close()
-        _orig_print(f"⛔ 已有 {name} 实例在运行（{lock_path.name} 被占用）。")
-        _orig_print("   请等待该任务退出；不要删除仍被占用的锁文件。")
-        sys.exit(1)
+        hint = ("另一个知识库写任务（论文精读/抓取入库/日报/蒸馏）正在进行，"
+                "完成后即可启动B站；无需修改配置。") if name == "knowledge" else "请等待该任务退出。"
+        _orig_print(f"⛔ 已有 {name} 实例在运行（{lock_path.name} 被占用）。{hint}")
+        _orig_print("   不要删除仍被占用的锁文件。")
+        raise LockBusy(name)
     f.seek(0)
     f.truncate()
     f.write(f"{os.getpid()} {datetime.datetime.now().isoformat()}\n")

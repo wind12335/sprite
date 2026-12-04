@@ -33,7 +33,7 @@ from sprite.flow import Watcher, reply_loop
 from sprite.flow.runner import _label
 from sprite.llm import LLM
 from sprite.paper_dossier import build_dossier
-from sprite.logutil import acquire_lock, install_timestamped_print, usage_summary
+from sprite.logutil import LockBusy, acquire_lock, install_timestamped_print, usage_summary
 from sprite.mind import Brain, CommentHistory, Knowledge, Memory, archive_reports
 from sprite.platforms import command_platform, finish_platform, report_state
 
@@ -748,17 +748,29 @@ def main() -> None:
     READONLY = ("status", "ask", "usage", "login", "gossip", "housekeep",
                 "search", "agent", "card")
     platform = command_platform(args.cmd, getattr(args, "post", False))
-    if platform:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-        acquire_lock("qq" if platform == "qq" else "sprite")
-        if args.cmd == "watch":
+    try:
+        if platform:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            acquire_lock("qq" if platform == "qq" else "sprite")
+            if args.cmd == "watch":
+                acquire_lock("knowledge")
+        elif args.cmd in KNOWLEDGE_WRITERS:
             acquire_lock("knowledge")
+        elif args.cmd not in READONLY:
+            acquire_lock()
+    except LockBusy as busy:
+        # 锁冲突 ≠ 配置错误：给平台态写准确原因，别把用户引向"检查配置"
+        if platform:
+            what = "QQ" if platform == "qq" else "B站"
+            report_state(platform, "failed",
+                         "启动时发现其他任务正在占用资源，本平台未启动。"
+                         if busy.args[:1] != ("knowledge",) else
+                         "另一个知识库任务（论文精读/抓取入库/日报/蒸馏）正在运行，"
+                         f"{what}已推迟启动；等它完成后重试即可，无需修改配置。")
+        raise SystemExit(1) from None
+    if platform:
         report_state(platform, "starting" if platform == "qq" else "running",
                      "正在连接 NapCat。" if platform == "qq" else "B站任务正在执行。")
-    elif args.cmd in KNOWLEDGE_WRITERS:
-        acquire_lock("knowledge")
-    elif args.cmd not in READONLY:
-        acquire_lock()
     try:
         if inspect.iscoroutinefunction(args.func):
             asyncio.run(args.func(args))
