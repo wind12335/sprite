@@ -159,7 +159,7 @@ WSL 项目目录内：
 
 发布前已通过 **234 项离线回归**、原生 GUI 交互测试、EXE 冒烟测试和真实 WSL 只读连接验证；这些验证不等于真实账号发言或真实模型内容质量验证。完整参数、数据目录与测试方式见 [使用手册](docs/USAGE.md)，后续计划见 [ROADMAP](docs/ROADMAP.md)。
 
-旧 Tkinter 客户端 `tools/sprite_widget.py` 与 `scripts/` 作为兼容入口保留，不是新版 EXE；旧脚本包含固定路径与不同进程管理方式，日常操作优先使用新版平台页或前台 CLI。
+旧 Tkinter 客户端已移除。`scripts/start.sh|stop.sh` 现在只是 `PlatformManager` 的薄封装，与桌面平台页共用同一套单实例和停止语义；`scripts/platform.py status|start|stop` 可直接在命令行查看和操作平台。
 
 ## 隐私与风险
 

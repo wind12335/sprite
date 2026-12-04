@@ -23,11 +23,11 @@ wechatauto_logs/
 __pycache__/
 *.pyc
 
-# 桌宠部署产物与个人头像
-sprite_dir.txt
-napcat_dir.txt
-tools/avatar.gif
-tools/avatar.png
-tools/sprite_avatar*.png
-widget.lock
+# 本机运行产物
 *.pid
+
+# 本机构建的桌宠 EXE 与其构建环境（不含源码；EXE 需自行构建）
+SpriteDesktop.exe
+*.spec
+.build-venv/
+build-tmp/

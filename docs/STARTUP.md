@@ -98,7 +98,7 @@ cd ~/workspace/sprite
 
 保持终端打开，GUI 会复用该服务；调试结束可在此终端按 `Ctrl+C`。不要同时启动另一份 API，也不要公开 `data/desktop-connection.json`。
 
-历史 `scripts/` 和 Tkinter widget 没有随新版桌宠全面重写；其中包含固定路径及旧启停逻辑，仅作为迁移参考，不建议与新版混用。
+旧 Tkinter widget 已移除。`scripts/` 的平台启停已改为委托 `PlatformManager`，与桌面平台页语义一致；脚本仍负责 NapCat 本体的拉起（`start.sh qq`）与停止（`stop.sh napcat`），这部分桌面不接管。
 
 ## 故障排查
 

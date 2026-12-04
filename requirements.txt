@@ -1,6 +1,6 @@
 # ── WSL/Ubuntu 侧依赖（主程序：B站/QQ/知识库/论文）──
 # 另需系统包（论文入库功能用）：sudo apt install poppler-utils
-# Windows Qt 桌宠见 tools/requirements-desktop.txt；旧 Tkinter 客户端见 tools/requirements.txt
+# Windows Qt 桌宠见 tools/requirements-desktop.txt
 bilibili-api-python>=17.0.0
 requests>=2.31.0
 curl_cffi
