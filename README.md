@@ -82,7 +82,20 @@ $env:TMP = $env:TEMP
 & $Python "$Source\tools\build_desktop.py" --output D:\sprite-dist\v0.4.0
 ```
 
-生成的入口是 `D:\sprite-dist\v0.4.0\SpriteDesktop.exe`。EXE 包含 GUI 依赖和默认素材，不包含 WSL 后端、实际配置、凭据或知识库；本仓库不提供代码签名，遇到安全提示请核实构建来源，不要关闭系统保护。
+构建完成后输出目录里会有两个文件：`SpriteDesktop.exe` 和 `SpriteDesktop.exe.sha256`。EXE 包含 GUI 依赖和默认素材，不包含 WSL 后端、实际配置、凭据或知识库。
+
+**关于代码签名与 SmartScreen**：本项目没有代码签名证书，Windows 首次运行会显示"Windows 已保护你的电脑"。这是未签名程序的正常现象，不是文件损坏。正确做法：
+
+1. **先校验再运行**。发布者应把 `.sha256` 与 EXE 经不同渠道给出（例如 EXE 走网盘、哈希值写在 GitHub Release 说明里）。拿到后任选其一核对：
+   ```powershell
+   # 方式一：仓库自带的校验器（读 EXE 旁的 .sha256）
+   py -3.11 "\\wsl.localhost\<发行版>\home\<用户>\workspace\sprite\tools\build_desktop.py" verify D:\sprite-dist\v0.4.0\SpriteDesktop.exe
+   # 方式二：不依赖任何脚本，手动比对
+   Get-FileHash D:\sprite-dist\v0.4.0\SpriteDesktop.exe -Algorithm SHA256
+   ```
+   输出的哈希必须与发布页给出的值逐字符一致，否则**不要运行**。
+2. 校验通过后，在 SmartScreen 提示里点"更多信息 → 仍要运行"。请只对自己校验过的构建这样做，不要为了省事关闭系统防护。
+3. 校验只能证明"文件与某次构建一致"，**不能证明发布者身份**——哈希值本身要来自你信任的渠道。
 
 ### 首次连接
 
