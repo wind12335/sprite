@@ -1,144 +1,120 @@
-# sprite 启动手册（STARTUP）
+# sprite 启动与升级手册
 
-> 场景：WSL 重启后 / 手动停掉后，把整套系统拉起来。
-> 两个部分互相独立：**QQ 侧**（NapCat + 适配器）和 **B站侧**（watch/social），可以只启动需要的部分。
+适用于 v0.4.0，安装与 Windows 构建命令见 [README](../README.md)。新版由三个独立部分组成：Windows 桌宠、WSL 桌面 API，以及按需运行的 QQ/B站进程；NapCat 是需要单独管理的 QQ 协议端。
 
-## 主人口令速查（QQ里直接发给智谱娘，群里不用@，只认主人）
+## 正常启动顺序
 
-| 口令 | 作用 |
-|---|---|
-| `/帮助` | 列出全部口令（**记不住就只记这一条**） |
-| `/状态` | B站watch/NapCat/知识库/闭嘴概况 |
-| `/token` | 今日 token 消耗 |
-| `/闭嘴` | 当前会话闭嘴（只闭这个群/私聊） |
-| `/全局闭嘴` | 全部会话闭嘴 |
-| `/回来` `/全局回来` | 解除闭嘴 |
-| `/重置记忆` | 清空当前会话上下文（知识库不动） |
+1. 确认 WSL 项目有 Python 3.11+ 的 `.venv`，依赖与本机 `config.toml` 已准备好。
+2. 如需 QQ，先启动自己的 NapCat 部署，在 WebUI 登录 QQ 并启用正向 WebSocket。
+3. 在 Windows 打开 `SpriteDesktop.exe`，进入「设置」选择发行版，填写项目 Linux 绝对路径，点击「连接后端」。
+4. 先用「知识库」验证本地检索，再使用「平台」确认启动 QQ 或 B站。
+5. 需要知识整理时使用「任务与存储」，先生成、核对，再单独确认清理。
 
-## 一图流
+GUI 不会安装 NapCat、代替扫码、自动启动平台、创建定时任务或自动授权模型费用。关闭工作台只隐藏窗口；退出 GUI 也不会终止已经运行的后端或任务。
 
-```
-WSL 重启
-  ├── QQ侧：① 启动 NapCat（30秒自动登录）→ ② 启动 sprite qq → 完成
-  └── B站侧：③ 启动 sprite watch（常驻）或已配 cron 则无需手动
-```
+## WSL 路径与连通性
 
-## QQ 侧启动（两步）
+公开桌面源码的项目路径默认留空，填写类似 `/home/<linux-user>/workspace/sprite` 的实际路径，不要填 Windows UNC 路径。路径内必须存在 `.venv/bin/python` 和项目代码。
 
-### ① 启动 NapCat（协议端，挂小号）
+| 端口 | 用途 | 说明 |
+|---|---|---|
+| `127.0.0.1:47615` | sprite 桌面 API | 仅本机、Bearer 认证；GUI 自动取得连接信息 |
+| `127.0.0.1:3001` | NapCat OneBot 正向 WebSocket | 需与 `[qq].ws_url` 及通道 token 一致 |
+| `127.0.0.1:6099/webui` | NapCat 管理页面 | 默认地址；扫码、通道设置、WebUI 登录 |
 
-```bash
-sudo screen -dmS napcat xvfb-run -a /root/Napcat/opt/QQ/qq --no-sandbox
-```
+Windows 到 WSL 的 localhost 转发需可用。若连接不通，先检查 WSL 服务和端口转发；不要将桌面 API 改成监听 `0.0.0.0`，也不要关闭认证来排错。
 
-- 已配置自动登录小号 你的机器人小号（config/环境变量 BOT_QQ），约 20-30 秒完成登录并监听 3001
-- 确认就绪（看到 `127.0.0.1:3001` 即成功）：
+## QQ 启动与认证
 
-```bash
-sudo ss -tln | grep 3001
-```
+### 第一步：确认 NapCat
 
-### ② 启动智谱娘 QQ 适配器
+NapCat 的安装方式及路径以自己的部署为准，参考 [NapCat 文档](https://napcat.napneko.icu/)。不要重复启动已有的 NapCat 实例，也不要为了重启而批量结束 QQ 进程。
 
-```bash
-cd ~/workspace/sprite && source .venv/bin/activate
-python -u main.py qq
-```
+在 WebUI 中：
 
-- 看到 `已连接 OneBot 实现：ws://127.0.0.1:3001` 即成功
-- 想退出：`Ctrl+C`；想后台挂着：`nohup python -u main.py qq > qq.log 2>&1 &`
-- 防双开：已有实例在跑时会提示 `⛔ 已有 qq 实例在运行`（锁文件 `data/qq.lock`）
+1. 登录机器人 QQ，首次或会话过期时扫码。
+2. 启用 OneBot v11 正向 WebSocket 服务，示例端口 `3001`。
+3. 将该服务的 token 填入项目 `[qq].access_token`。
+4. 设置 `[qq].owner_qq`，先将 `group_whitelist` 限制为测试群。
 
-### 日常启停命令速查
+**WebUI 登录 token 与 OneBot 通道 token 不同。** 忘记 token 时在本机查看对应配置，勿把完整配置、token 或二维码贴入仓库、聊天或截图。
 
-| 操作 | 命令 |
-|---|---|
-| 看 NapCat 控制台 | `sudo screen -r napcat`（`Ctrl+A` 再按 `D` 退出查看，不会停掉进程） |
-| 停 NapCat | `sudo screen -S napcat -X quit` |
-| 查 3001 是否监听 | `sudo ss -tln \| grep 3001` |
-| 查 WebUI 登录令牌 | `sudo cat /root/Napcat/opt/QQ/resources/app/app_launcher/napcat/config/webui.json \| grep token` |
-| WebUI（扫码/改配置） | Windows 浏览器 `http://localhost:6099/webui` |
-| 停 sprite qq（后台模式） | `kill $(cat data/qq.lock)` 或 `pkill -f "main.py qq"` |
+### 第二步：启动 sprite QQ 适配器
 
-## B 站侧启动
+推荐在「平台 → QQ」点击「启动」，阅读真实回复与模型费用提示后确认；也可在 WSL 前台执行：
 
 ```bash
-cd ~/workspace/sprite && source .venv/bin/activate
-
-# 常驻模式（每2小时扫一轮，含发动态/评论/楼中楼社交清扫）
-nohup python -u main.py watch > run.log 2>&1 &
-
-# 或单轮模式（推荐配 cron，见下）
-python -u main.py watch --once
-
-# 只跑社交清扫（回复楼中楼/动态评论）
-python -u main.py social [--dry-run]
+cd ~/workspace/sprite
+.venv/bin/python -u main.py qq
 ```
 
-cron 单轮方案（`crontab -e`，每 2 小时第 10 分，自带进程锁不怕与手动跑冲突）：
+- 通道连接成功不等于 QQ 已在线；平台页会根据心跳区分在线、未登录或掉线。
+- 普通连接失败会退避重连。
+- 握手 401/403 表示认证被拒，适配器退出并记录认证事件；桌宠收到事件后只打开一次默认管理页，不把 token 放进 URL。
+- 修复 token 或登录状态后，重新启动适配器以读取新配置；不会自动修改本机配置或给未知进程发信号。
+- 群白名单为空表示不限制群号，黑名单优先；先验证主人私聊 `/状态`，再在测试群中 @机器人。
 
-```
-10 */2 * * * cd ~/workspace/sprite && .venv/bin/python -u main.py watch --once >> run.log 2>&1
-```
+主人命令：`/帮助`、`/状态`、`/token`、`/搜 关键词`、`/闭嘴`、`/回来`、`/全局闭嘴`、`/全局回来`、`/重置记忆`。重置会话记忆不删除知识库；搜索与普通对话仍可能访问外部服务。
 
-## 开机自启（可选，你的 WSL 支持 systemd）
+## B站启动
 
-创建 `/etc/systemd/system/napcat.service`：
-
-```ini
-[Unit]
-Description=NapCat QQ protocol bridge
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/xvfb-run -a /root/Napcat/opt/QQ/qq --no-sandbox
-Restart=on-failure
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-
-创建 `/etc/systemd/system/sprite-qq.service`：
-
-```ini
-[Unit]
-Description=sprite QQ adapter (智谱娘)
-After=network.target napcat.service
-
-[Service]
-Type=simple
-User=<你的用户名>
-WorkingDirectory=~/workspace/sprite
-ExecStart=~/workspace/sprite/.venv/bin/python -u main.py qq
-Restart=on-failure
-RestartSec=15
-
-[Install]
-WantedBy=multi-user.target
-```
-
-启用（一次性）：
+首次在 WSL 中登录并核对账号：
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now napcat sprite-qq
-systemctl status sprite-qq --no-pager   # 查看运行状态
+cd ~/workspace/sprite
+.venv/bin/python main.py login
+.venv/bin/python main.py status
+.venv/bin/python main.py watch --once --dry-run
 ```
 
-启用后 WSL 重启即自动全套拉起，无需手动任何步骤；journalctl -u sprite-qq -f 可看实时日志。
-（注意：若启用 systemd 自启，就不要再手动 nohup 启动，避免双开——进程锁会拦住第二个。）
+桌宠平台页默认与最后一条命令相同：**单轮预演**，不公开发布，但仍有网络访问、模型费用和本地笔记写入。取消「预演」后再确认，才执行真实单轮扫描，可能触发配置允许的评论、动态、专栏或社交回复。
+
+如确需常驻，在前台执行 `watch`；根据 `[watch].scan_interval_seconds` 循环，按 `Ctrl+C` 停止。桌面按钮不会自动创建循环调度或 cron。
+
+## 单实例、停止和任务互斥
+
+- 同一 WSL 用户下，QQ 与 B站分别使用全局锁，并保留项目内锁；桌面和 CLI 入口共同参与，开发副本与发布副本也不会各启动一个同类平台。
+- 用户级运行状态与锁位于 `~/.local/state/sprite/platforms/`，不是项目共享配置，不应上传。
+- 平台页只向校验过身份的单个进程请求停止；不会停止另一平台或 NapCat。
+- 老版本重复实例会显示冲突并阻止新增；请从各自原启动方式正常关闭多余实例。
+- 某些旧后台实例忽略中断信号，平台页会明确报告不能停止，不会强制结束；通过原启动方式处理后使用新版重启。
+- 论文、摄取、日报、蒸馏、B站 `watch` 和知识整理共用知识写锁；清理时锁被占用会拒绝执行，先结束相关写任务再重试。
+- **不要删除运行中的锁文件。** 锁文件可能包含状态结构，不可直接把文件内容交给 `kill`；也不建议用宽泛 `pkill` 结束其它项目进程。
+
+## 版本升级
+
+1. 先结束或等待当前模型任务和平台写任务；不要中断正在确认清理的操作。
+2. 退出旧 GUI，保留本机实际配置、全部 `data/` 和相关来源清单。
+3. 在自己的工作分支检查 `git status`，按正常 Git 流程更新代码；不要用强制重置覆盖未提交改动。
+4. 重新安装有变化的 WSL 依赖；在 Windows 构建新的输出目录，验证后再切换 EXE。
+5. 后端进程不会因修改源码而自动热更新。若旧 API 仍在运行，先核对其 PID、命令行和项目目录，确认没有运行任务，再正常停止原实例并重新连接。
+
+需要便于手动停止的调试方式时，在 WSL 前台运行：
+
+```bash
+cd ~/workspace/sprite
+.venv/bin/python -m sprite.desktop
+```
+
+保持终端打开，GUI 会复用该服务；调试结束可在此终端按 `Ctrl+C`。不要同时启动另一份 API，也不要公开 `data/desktop-connection.json`。
+
+历史 `scripts/` 和 Tkinter widget 没有随新版桌宠全面重写；其中包含固定路径及旧启停逻辑，仅作为迁移参考，不建议与新版混用。
 
 ## 故障排查
 
-| 症状 | 原因与处理 |
+| 现象 | 检查事项 |
 |---|---|
-| **凭据速查** | WebUI token：`sudo cat /root/Napcat/opt/QQ/resources/app/app_launcher/napcat/config/webui.json \| grep '"token"'`；WS token 与 LLM Key：`grep -E "access_token\|api_key" config.toml`（凭据只存在 gitignore 的文件里，勿写进文档/代码） |
-| 3001 一直不监听 | NapCat 没登录。**隔天/隔几天首次启动大概率要重新扫码（会话过期，属正常现象）**：开 WebUI（6099）→ QQ登录页 → 小号扫码。快速登录重启法：`sudo screen -dmS napcat xvfb-run -a /root/Napcat/opt/QQ/qq --no-sandbox -q <你的小号QQ>` |
-| 小号掉线（登录态过期） | WebUI 里重新扫码；NapCat 会话一般能维持很久，掉线多因异地/风控 |
-| sprite qq 提示连接断开 | 正常现象（自动重连）；持续失败检查 NapCat 是否还活着、3001 是否监听 |
-| `⛔ 已有 qq 实例在运行` | 确认没有旧进程（`pgrep -af "main.py qq"`）后删锁：`rm data/qq.lock` |
-| WebUI 打不开（Windows） | WSL 端口转发抽风，用 WSL IP 替代 localhost：`hostname -I` 查 IP |
-| QQ 机器人不回消息 | ① 私聊开关/群白名单（config.toml [qq]）② 同会话 20s 冷却 ③ 当日 300 条限额 ④ 看日志是否收到消息事件 |
-| WSL 里网络对 GitHub 龟速 | 更新 NapCat 时用镜像并行下载（本次部署经验：gh.acmsz.top + 8路并行） |
+| WSL 服务启动失败 | 发行版名称、Linux 项目路径、`.venv/bin/python`、依赖、47615 是否被旧版 API 占用 |
+| 新页面提示需要更新后端 / 404 | EXE 与后端版本不匹配；更新代码并正常重启旧 API |
+| NapCat 管理页打不开 | 协议端是否启动、6099 是否监听、Windows/WSL localhost 转发是否正常 |
+| OneBot 401/403 | 使用的是通道 token，而不是 WebUI token；修改后重新启动适配器 |
+| QQ 通道连接但不回复 | QQ 在线状态、主人号、群白黑名单、私聊开关、触发方式、冷却与每日额度 |
+| 已有实例 / 实例冲突 | 从原终端或服务管理器结束旧实例，不删锁、不批量强杀 |
+| 停止后显示“停止中” | 等待当前进程处理信号；旧版忽略信号时会报告具体限制 |
+| PDF 任务失败或提示保留 | 检查 Poppler、文本层、图像/乱码、模型 JSON/截断错误；失败原件应保留 |
+| 知识库写任务正在运行 | 等待论文/摄取/综述结束，或正常停止 B站 watch 后再整理 |
+| 清理按钮不可用 | 尚无有效计划、没有候选、未人工核对、任务运行中、预览失效或已断线 |
+| 清理校验失败 | 原件、输出或收藏状态已变化，刷新并重新生成计划，不手工绕过检查 |
+| WSL 删除文件后 Windows 空间未等量增加 | WSL 文件系统空间已释放，不代表虚拟磁盘文件自动收缩；本项目不会自动压缩 VHDX |
+
+日志排查只分享必要的脱敏片段，不分享原始凭据文件或完整聊天历史。

@@ -1,231 +1,173 @@
 <p align="center">
-  <img src="assets/sprite_icon.png" width="180" alt="sprite"/>
+  <img src="assets/sprite_icon.png" width="160" alt="sprite"/>
 </p>
 
-<h1 align="center">sprite ✨</h1>
+# sprite
 
-<p align="center">B站 + QQ 双端 AI 桌宠助手 · 任意 OpenAI 兼容模型（GLM / DeepSeek / Qwen / Kimi…）</p>
+Windows 桌宠与本地知识工作台，连接 WSL 中的 Bilibili、QQ 和论文知识库。
 
-默认人设是智谱娘（GLM 出品），但大脑可插拔——DeepSeek、Qwen、Kimi 等任意 OpenAI 兼容模型都能换上，人设也在配置里随便改。她住进你的 WSL：白天在 B 站看 AI 知识视频写笔记、发动态、回评论；在 QQ 群里有人设地聊天、看图、认主人；晚上把一天的知识蒸馏成综述同步进 Obsidian；还能把论文 PDF 吃进知识库。Windows 桌面上有一只桌宠，一键启停所有能力。
+当前功能基线为 **v0.4.0**：Windows 使用 **PySide6 / Qt Quick** 提供交互，WSL 保留模型调用、平台适配、资料与索引。可构建单文件 `SpriteDesktop.exe`，但它**不是脱离 WSL 的独立后端**。
 
+仓库只提供源码、配置模板、测试和默认素材；实际配置、账号凭据、聊天记录、论文、报告及本机 EXE 不随源码上传。默认人设可替换，模型通过 OpenAI 兼容接口配置；具体模型可用性与套餐用途以服务商说明为准。
+
+## 本次更新
+
+- **五页工作台**：聊天、知识库、任务与存储、平台、设置；透明桌宠、拖动、托盘、勿扰及窗口位置恢复。
+- **平台启停**：确认启动或停止 QQ/B站；同一 WSL 用户下，桌面与命令行入口共同限制每个平台一个实例。B站桌面入口默认单轮预演。
+- **认证提示**：OneBot 握手返回 401/403 时停止无效重试，并按故障事件打开一次本机 NapCat 管理页；不会在 URL 中携带 token。
+- **归档也能搜索**：SQLite FTS5 增量索引，中英文术语、论文编号与完整分块检索；收藏资料受清理保护。
+- **论文不只做短摘要**：按 PDF 物理页分块生成详细知识稿，保留创新原理、术语、公式算法、实验设置与数字、局限及来源定位，不把所有分块再压成唯一摘要。
+- **确认后释放空间**：先生成详细稿和专题综述，归档笔记全文保存在合并档案附录中；核对并二次确认后，才删除本次计划覆盖的原件。
+- **可靠性改进**：有界 QQ 消息处理、发送确认后记账、SQLite token 用量账本、桌面聊天请求去重、失败与截断显式反馈。
+
+```text
+Windows 桌宠 / 工作台
+        │ 本机 HTTP + Bearer 认证
+        ▼
+WSL: sprite.desktop
+  ├─ 知识问答、文档导入与后台任务
+  ├─ 平台控制 → QQ 适配器 → 已登录的 NapCat
+  │           └ B站 watch → 已保存的 B站登录凭据
+  ├─ SQLite FTS5 知识索引与用量记录
+  └─ 详细论文稿 → 专题综述与原文附录 → 核对 → 确认清理
 ```
-                 ┌─────────────────────────────┐
-                 │  任意 OpenAI 兼容 LLM 厂商     │
-                 │  GLM / DeepSeek / Qwen / Kimi │
-                 │  （看图需多模态视觉模型）        │
-                 └──────────┬──────────────────┘
-        ┌───────────────────┼───────────────────┐
-   ┌────▼─────┐       ┌─────▼──────┐      ┌─────▼─────┐
-   │ B站 watch │       │  QQ 侧      │      │ 知识中枢   │
-   │ 搜→筛→深解 │       │ NapCat WS   │      │ TF-IDF检索 │
-   │ 动态/评论  │       │ 人设/RAG/看图│      │ 记忆/蒸馏  │
-   └────┬─────┘       └─────┬──────┘      └─────┬─────┘
-        └───────────────────┼───────────────────┘
-                    ┌───────▼────────┐
-                    │ Obsidian 知识库 │  ← 日报/综述/论文笔记
-                    └────────────────┘
-                    ┌────────────────┐
-                    │ Windows 桌宠 GUI │  ← 一键启停/综述/吸收论文
-                    └────────────────┘
-```
 
-## 常用命令速查（WSL 内执行）
+## 1. 准备 WSL 后端
+
+需要 WSL2 / Ubuntu、Python **3.11 或更新版本**、支持 FTS5 的 SQLite，以及 Poppler。Ubuntu 22.04 的系统 Python 可能低于要求，请先准备合适的 Python，不要覆盖系统解释器。
+
+以下命令在 **WSL 终端**执行；示例使用 Python 3.11，已有较新版本时可替换解释器名称：
 
 ```bash
-cd ~/workspace/sprite          # 你的运行目录（从GitHub clone的则是 sprite）
-
-./start.sh widget              # 🐟 启动/重启 Windows 桌宠（自动停旧实例、部署最新代码）
-./start.sh bili                # 启动 B站侧（watch 常驻，每2小时一轮）
-./start.sh qq                  # 启动 QQ侧（自动拉 NapCat 并等就绪）
-./start.sh all                 # 两侧都启动
-./stop.sh all                  # 全停（也可 ./stop.sh qq / bili）
-./status.sh                    # 查看各进程/端口状态
-
-.venv/bin/python main.py paper # 📄 吸收 data/papers 里全部未解析论文
-tail -f run.log                # 实时看 B站侧在干什么
-tail -f qq.log                 # 实时看 QQ侧
-```
-
-> 🐟 桌宠忘了命令也能启动：**直接双击 `D:\sprite_widget.py`**（部署副本可独立运行，
-> 有单实例锁不会双开；但拿不到最新代码更新——更新代码后还是要跑一次 `./start.sh widget`）。
-
-## 功能总览
-
-| 端 | 能力 |
-|---|---|
-| B站 | 关键词+UP主订阅→两级筛选（便宜模型快筛省 70% token）→字幕深度解析→发动态@主人→总结评论→楼中楼追问（防杠精） |
-| QQ | NapCat/OneBot v11，人设对话、@/关键词/私聊触发、图片理解（需多模态模型）、主人识别、/命令、防刷屏防杠精、两级禁言 |
-| 知识 | 报告入库→TF-IDF 检索（纯本地零依赖）；`distill` 把相关报告蒸馏成综述；MemGPT 式会话归档 |
-| Obsidian | 所有报告/综述/论文笔记带 YAML frontmatter 写入你的 vault |
-| 论文 | PDF→LLM 解析→结构化笔记→知识库+Obsidian；`ingest` 自动抓 arXiv/HF 日报新论文落盘、HF博客进资讯报告 |
-| QQ花边 | 群里说"吃瓜/八卦"或发 `/瓜`：抓 HN/Reddit/HF 真实圈内资讯，人设口吻播报（领域跟随你的关键词） |
-| QQ联网 | 问知识库没有的事实性问题自动联网搜索（搜狗+必应双引擎、无Key），带来源回答；`/搜 关键词` 直出结果 |
-| 防注入 | 四层提示词注入防御：输入消毒/结构隔离/特征硬偏转/输出审计（实测9类攻击拦截、零误伤） |
-| 桌宠 | Windows tkinter 无边框置顶小部件：B站/QQ 一键启停、今日/补昨日综述、吸收论文、状态、保洁、编辑配置 |
-
-## 安装（一步一步来）
-
-环境要求：Windows 10/11 + WSL2 (Ubuntu)；NapCat 需以 root 安装（步骤 4）。
-
-### 1. 拉代码 + Python 环境（WSL 内）
-
-```bash
-git clone https://github.com/wind12335/sprite.git
+mkdir -p ~/workspace
+cd ~/workspace
+git clone --branch feat/desktop-knowledge-retention-v0.4 https://github.com/wind12335/sprite.git
 cd sprite
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-sudo apt install poppler-utils   # 论文入库功能用（pdftotext 提取 PDF 文本）
+python3.11 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+sudo apt install poppler-utils
 ```
 
-### 2. 配置模型（任意 OpenAI 兼容厂商）
+从 `config.example.toml` 创建本机 `config.toml`，已有实际配置时不要覆盖；至少核对：
+
+| 配置 | 用途 |
+|---|---|
+| `[llm]` 的 `base_url / api_key / model` | 问答、论文与综述模型；也可用 WSL 环境变量 `GLM_API_KEY` 覆盖主模型密钥 |
+| `[llm_screen]` | 快筛及工具路由模型；空端点和密钥继承主模型 |
+| `[watch]` | 关键词、订阅 UP、公开发布开关和限额 |
+| `[qq]` 的 `ws_url / access_token / owner_qq` | NapCat 通道及主人识别 |
+| `[qq].group_whitelist` | 建议先限制为测试群；空列表表示不限制群号，不是禁止群聊 |
+| `[obsidian].vault_path` | 可选；空值表示不启用同步 |
+
+没有模型密钥也能连接桌面 API、查看和检索已有知识；需要模型的操作会报告缺少配置。首次使用请先阅读模板中的发布开关和额度设置。
+
+## 2. 在 Windows 启动桌宠
+
+### 从源码运行或构建 EXE
+
+以下示例在 **Windows PowerShell** 执行，推荐 Windows Python 3.11；将 `<linux-user>` 和发行版改成自己的实际值。构建环境、临时目录与产物均放到 D 盘示例目录，和 WSL 的 `.venv` 分开：
+
+```powershell
+$Source = "\\wsl.localhost\Ubuntu-22.04\home\<linux-user>\workspace\sprite"
+py -3.11 -m venv D:\sprite-build\.venv
+$Python = "D:\sprite-build\.venv\Scripts\python.exe"
+& $Python -m pip install -r "$Source\tools\requirements-desktop.txt"
+
+New-Item -ItemType Directory -Force D:\sprite-build\tmp | Out-Null
+$env:TEMP = "D:\sprite-build\tmp"
+$env:TMP = $env:TEMP
+
+& $Python "$Source\tools\desktop\app.py"
+# 或构建单文件 EXE，输出目录不能已有同名 EXE：
+& $Python "$Source\tools\build_desktop.py" --output D:\sprite-dist\v0.4.0
+```
+
+生成的入口是 `D:\sprite-dist\v0.4.0\SpriteDesktop.exe`。EXE 包含 GUI 依赖和默认素材，不包含 WSL 后端、实际配置、凭据或知识库；本仓库不提供代码签名，遇到安全提示请核实构建来源，不要关闭系统保护。
+
+### 首次连接
+
+1. 在 Windows 打开 EXE，进入「设置」。
+2. 填写实际 WSL 发行版和 Linux 项目绝对路径，例如 `/home/<linux-user>/workspace/sprite`；公开源码中的项目路径默认留空。
+3. 点击「连接后端」：优先复用服务，否则通过项目 `.venv/bin/python` 启动 `sprite.desktop`。
+4. 服务使用 `127.0.0.1:47615`；先在「知识库」检索一个已有术语，再尝试问答。
+
+无需为桌宠安装 Windows 端模型 SDK。GUI 偏好与小型日志写入 Windows 用户应用数据目录；单文件 EXE 的临时解包位置由系统临时目录决定，并不因 EXE 放在 D 盘就完全不使用 C 盘。
+
+关闭工作台可从桌宠或托盘重新打开；**退出桌宠不会停止 WSL API、QQ 或 B站任务**。本程序不自动安装开机自启或定时任务。
+
+## 3. 连接 QQ 与 Bilibili
+
+### QQ / NapCat
+
+按 [NapCat 文档](https://napcat.napneko.icu/) 安装协议端，启动并登录测试 QQ，启用 OneBot v11 **正向 WebSocket**，默认端口 `3001`。项目 `[qq].access_token` 必须和该 WebSocket 服务的 token 一致。
+
+- **WebUI token**：登录 NapCat 管理网页使用。
+- **OneBot token**：sprite 连接消息通道使用；两者不能混用。
+- 桌宠「平台 → QQ → 启动」只启动 sprite 的 QQ 适配器，**不会安装或启动 NapCat，也不会代替扫码登录**。
+- 默认管理页为 `http://127.0.0.1:6099/webui`；401/403 会触发一次自动打开，普通网络断线或 QQ 掉线会显示不同状态。
+- QQ 可真实回复消息并消耗模型额度；先用主人账号私聊 `/状态`，再在测试群验证。
+
+### Bilibili
+
+先在 WSL 登录并检查身份：
 
 ```bash
-cp config.example.toml config.toml
-nano config.toml
+cd ~/workspace/sprite
+.venv/bin/python main.py login
+.venv/bin/python main.py status
 ```
 
-必填项（模板里搜 ★）：
-- `[llm] base_url + api_key + model`：按你选的厂商填（下面有现成对照）
-- `[watch] master_uid`：你的B站 UID（动态@你）；`comment_at_uid`：评论里@的账号
-- `[qq] owner_qq`：你的主 QQ 号（人设认主人，私聊免冷却）
-- `[obsidian] vault_path`：你的 Obsidian 库路径（不用可留空）
+然后使用「平台 → Bilibili → 启动」。默认勾选「预演」，执行单轮 `watch --once --dry-run`：不公开发送，但仍会访问网络、调用模型，并可能保存笔记。取消预演并确认后，可能按配置发布评论、动态、专栏及社交回复；单轮结束进程退出。
 
-**厂商对照**（都是 OpenAI 兼容接口，填三行就换脑）：
+平台页显示状态、PID、错误和停止按钮。发现旧版重复实例时会阻止新增并报告冲突，不会擅自批量杀进程。**不要删除正在使用的锁文件，也不要把锁文件内容直接当 PID 执行 kill。**
 
-| 厂商 | base_url | 大脑 model | 快筛 model | 看图 |
-|---|---|---|---|---|
-| 智谱 GLM（默认） | `https://open.bigmodel.cn/api/paas/v4` | `glm-5.3` | `glm-5.3-flash` | `glm-4.6v` |
-| 智谱 Coding Plan | `https://open.bigmodel.cn/api/coding/paas/v4` | 同上（套餐内） | 同上 | 同上（套餐内） |
-| DeepSeek | `https://api.deepseek.com` | `deepseek-chat` | `deepseek-chat` | 无视觉模型，`vision_model` 置空禁用看图 |
-| 通义 Qwen | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | `qwen-turbo` | `qwen-vl-plus` |
+更多连接与升级排错见 [启动手册](docs/STARTUP.md)。
 
-Key 获取：智谱 https://open.bigmodel.cn ｜ DeepSeek https://platform.deepseek.com ｜ 阿里 https://dashscope.console.aliyun.com 。**更安全**：不落盘，`export GLM_API_KEY=xxx`（环境变量优先于配置文件）。
+## 4. 知识整理与清理
 
-人设是 `[persona]` 里的提示词——默认智谱娘，你可以改成任何角色（DeepSeek 用户不妨试试大肥鱼人设 🐋）。
+在「任务与存储」中使用「知识整理与释放空间」：
 
-### 3. B站登录（一次性）
+1. **生成详细知识稿与综述**：确认模型费用；主题用于分析角度，不是文件过滤条件。处理已归档 PDF 和旧归档笔记，此阶段不删除原件。
+2. **核对预览**：查看保留输出、删除候选、保护原因和可释放字节；重点检查创新、术语、公式、图表、实验及限制。
+3. **明确确认删除**：勾选人工核对，再确认本次计划。后端重新检查内容哈希、保留证据、收藏状态和允许目录。
+
+重要边界：
+
+- 当前 PDF 提取依赖 `pdftotext / pdfinfo / pdfimages`，**没有 OCR 或完整视觉理解**；空白/乱码、嵌入图像及模型指出的缺失会阻止对应 PDF 清理。
+- 没有检测到图像也不等于矢量图、公式和语义无损，详细稿仍需人工核对。
+- 原笔记全文附录与来源清单用于清理后的检索和日报来源恢复，不要单独删除这些配套文件。
+- 旧日报、目录名 `absorbed` 或文件年龄都不是充分的删除依据；`distill --prune` 只是归档，不是永久删除。
+- 删除不进入垃圾桶、不可撤销、不保留永久副本；失败或来源变化时拒绝继续，已开始的部分清理可重试。
+- 清理只针对本项目 `data` 范围内的受控目录，不会清理外部 PDF、Obsidian 库、NapCat 缓存或系统文件。
+- 全文附录主要减少散落文件，不保证 Markdown 总字节数降低；主要空间收益来自确认删除 PDF。
+
+## 常用命令与测试
+
+WSL 项目目录内：
 
 ```bash
-.venv/bin/python main.py login     # 浏览器扫码，凭据存 data/credential.json（不出机器）
-.venv/bin/python main.py status    # 确认身份
+.venv/bin/python main.py watch --once --dry-run
+.venv/bin/python main.py qq
+.venv/bin/python main.py ask "KV Cache 的作用是什么"
+.venv/bin/python main.py paper
+.venv/bin/python main.py ingest --absorb
+.venv/bin/python main.py daily-digest
+.venv/bin/python main.py distill "CUDA" --max-files 10
+.venv/bin/python main.py usage
+.venv/bin/python -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
-### 4. 安装 NapCat（QQ 协议端，root 安装）
+发布前已通过 **234 项离线回归**、原生 GUI 交互测试、EXE 冒烟测试和真实 WSL 只读连接验证；这些验证不等于真实账号发言或真实模型内容质量验证。完整参数、数据目录与测试方式见 [使用手册](docs/USAGE.md)，后续计划见 [ROADMAP](docs/ROADMAP.md)。
 
-NapCat 是 QQ 的 OneBot v11 实现，sprite 通过 WebSocket 与它通信。按 [NapCat 文档](https://napcat.napneko.icu/) 以 root 装到 `/root/Napcat`（别处也行，见"路径变量"）。装好后：
+旧 Tkinter 客户端 `tools/sprite_widget.py` 与 `scripts/` 作为兼容入口保留，不是新版 EXE；旧脚本包含固定路径与不同进程管理方式，日常操作优先使用新版平台页或前台 CLI。
 
-1. 启动 NapCat，进 WebUI（默认 `http://localhost:6099/webui`）
-2. 添加**正向 WebSocket** 服务，端口 `3001`（与 `config.toml [qq] ws_url` 一致）
-3. QQ 登录页用**机器人小号**扫码
+## 隐私与风险
 
-网络注意：Windows 侧的 NapCat 要能被 WSL 访问，推荐 WSL2 **mirrored 模式**（`.wslconfig` 里 `networkingMode=mirrored`），`ws://127.0.0.1:3001` 直接互通。
-
-### 5. 一键启停
-
-```bash
-./scripts/start.sh bili    # B站侧常驻（每2小时：搜索→筛选→解析→动态/评论）
-./scripts/start.sh qq      # QQ侧：自动拉 NapCat 并等就绪 → 智谱娘上线
-./scripts/start.sh widget  # 部署并启动 Windows 桌宠（自动停旧实例）
-./scripts/start.sh all     # bili + qq
-
-./scripts/stop.sh all      # 全停；也可 ./scripts/stop.sh qq / ./scripts/stop.sh bili
-./scripts/status.sh        # 各进程/端口状态
-```
-
-### 6. Windows 桌宠（可选但强烈推荐）
-
-`./scripts/start.sh widget` 把 `tools/sprite_widget.py` 部署到 `D:\` 并用 Windows Python 启动（默认 `D:\anaconda3\python.exe` 且装有 pillow，路径不同改 `start.sh` 对应行）。
-
-- **左键点一下头像**：展开控制面板；**长按拖动**：挪位置；**右键**：菜单；**Esc**：收起
-- 换形象：放 `avatar.gif` 或 `avatar.png` 到仓库 `tools/` 下，重启 widget
-- 标题栏名字取自人设（`[persona].name` 或人设包）——QQ 人设叫什么，桌宠就叫什么
-- **状态表情**：官方小精灵自带四态套图（正常/眨眼/干活星眼冒汗/出错哭脸），按后端状态自动切换；收起态底部状态条 + 展开态标题栏状态点同步提示。按下头像会"陷一下"作为点击反馈
-- **自定义形象也支持表情套图**：放 `tools/avatar.png` 后，再放同名 `_blink/_working/_error` 姊妹帧（如 `avatar_blink.png`）即可拥有四态；只有单张也能跑（状态条兜底）
-- 排查看 `D:\widget.log`（含 400ms 粒度窗口状态飞行记录）
-
-### 7. 定时任务（可选）
-
-```bash
-crontab -e
-# 每2小时跑一轮B站情报
-0 */2 * * * cd ~/workspace/sprite && .venv/bin/python -u main.py watch --once >> run.log 2>&1
-# 每天早8点抓新论文+HF资讯（加 --absorb 直接解析入库）
-0 8 * * * cd ~/workspace/sprite && .venv/bin/python -u main.py ingest >> run.log 2>&1
-# NapCat 看门狗：掉线自动拉起
-*/5 * * * * ~/workspace/sprite/scripts/napcat_watchdog.sh >> /dev/null 2>&1
-```
-
-更多（systemd、启动复盘、FAQ）见 [docs/STARTUP.md](docs/STARTUP.md)；全部 CLI 命令见 [docs/USAGE.md](docs/USAGE.md)。 更新计划与人设包演进设计见 [docs/ROADMAP.md](docs/ROADMAP.md)。
-
-## 人设包（换名字换性格，一行配置）
-
-`personas/` 目录下每个 toml 就是一套人设（name + system_prompt）：
-
-```toml
-[persona]
-file = "personas/deepseek_whale.toml"   # 换成大肥鱼；留空则用内联人设
-```
-
-内置 `zhipu_girl.toml`（智谱娘）和 `deepseek_whale.toml`（大肥鱼）两个示例；自己照抄一份改两行就是新角色。桌宠标题栏的名字会自动跟着人设走。
-
-## 路径与账号变量
-
-默认布局是"root 装 NapCat + 仓库在 ~/workspace/sprite"，不同就环境变量覆盖：
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `NAPCAT_DIR` | `/root/Napcat` | NapCat 安装目录 |
-| `BOT_QQ` | 空 | 机器人小号QQ（填了启动带快速登录） |
-| `GLM_API_KEY` | 空 | GLM Key（优先于 config.toml） |
-
-## 快速体验
-
-```bash
-.venv/bin/python main.py ask "用一句话介绍你自己"     # 和智谱娘对话
-.venv/bin/python main.py watch --once                # 跑一轮B站情报（先填 master_uid）
-.venv/bin/python main.py daily-digest --prune        # 今日综述→Obsidian，归档原文
-.venv/bin/python main.py daily-digest --date 2026-10-25 --prune   # 补指定日期
-.venv/bin/python main.py paper ~/papers/xxx.pdf      # 吸收一篇论文
-```
-
-## 防线与默认值（config.toml `[safety]`）
-
-| 参数 | 默认 | 作用 |
-|---|---|---|
-| `aigc_label` | `🤖AI生成` | 每条评论/动态追加的显式标识 |
-| `reply_daily_limit` / `dynamic_daily_limit` | 30 / 3 | 每日总量上限 |
-| `reply_cooldown_per_user` | 1800s | 同一用户不被连刷 |
-| `reply_gap_seconds` / `max_reply_per_poll` | 45s / 3 | 降低行为密度 |
-| `watch_video_count` | 5 | 只盯最近几个视频 |
-
-## ⚠️ 风险与合规（务必读）
-
-1. **封号风险**：非官方接口 + 自动化行为违反平台用户协议，可能触发风控（限流、冻结、封号）。社区惯例：**一律用小号**、频率宁低勿高、从"被动回复"起步，不要一上来就高频发动态/评论。
-2. **AIGC 标识是法定义务**：《人工智能生成合成内容标识办法》自 2025-09-01 施行，AI 生成内容需显式标识。本框架默认给评论/动态加 `🤖AI生成` 后缀，视频投稿请手动勾选 AI 声明。
-3. **凭据安全**：`data/credential.json` 等同于你的账号密码，别提交 git、别发给别人；`data/` 已默认排除在任何远端之外。
-4. **内容责任**：评论/动态内容的责任在你。人设避免引导对立、引流、刷屏类指令。
-
-## 目录结构
-
-```
-sprite/
-├── main.py               # CLI 入口（login/status/watch/ask/distill/social/paper/daily-digest/qq/…）
-├── config.example.toml   # 配置模板（复制为 config.toml）
-├── sprite/               # 核心包
-│   ├── llm.py            #   GLM 客户端（重试/token统计/视觉调用）
-│   ├── bili/             #   B站：登录凭据/搜索/字幕/评论/动态
-│   ├── flow/             #   流水线：watch（视频情报）social（楼中楼）
-│   ├── qq/               #   QQ：onebot客户端 + 人设适配器
-│   ├── mind/             #   知识库（TF-IDF）+ 记忆/人设
-│   └── housekeep.py      #   MemGPT式保洁：会话归档/日志轮转/配额提醒
-├── tools/                # Windows侧工具（桌宠 GUI）
-├── personas/            # 人设包（一行配置换角色）
-├── assets/              # 图标等资源
-├── docs/                # 深入文档（STARTUP/USAGE）
-├── scripts/            # start/stop/status + NapCat看门狗
-└── data/                 # 运行时数据（gitignore，凭据/记忆/报告）
-```
+- `config.toml`、整个 `data/`、日志、个人头像与 NapCat 数据不应提交；`.gitignore` 不能替代对已跟踪文件和暂存区的审核。
+- 资料存储在本机，但执行模型问答、解析或总结时，相关文本会发送给所配置的模型服务商；本地存储不等于离线模型或零外发。
+- 使用前了解平台协议、自动化与生成内容标识要求；非官方平台接入可能受到限流、冻结或封号，建议测试账号、群白名单和保守频率。
+- 不在聊天、截图、日志或仓库中公开 token、二维码与会话凭据；不要将桌面 API 暴露到公网。
 
 ## License
 
-MIT — 见 [LICENSE](LICENSE)。使用本项目产生的账号风险自负。
+[MIT](LICENSE)。使用者需自行管理模型费用、内容责任及平台账号风险。
