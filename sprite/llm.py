@@ -1,4 +1,4 @@
-"""LLM 调用：走 OpenAI 兼容 /chat/completions 接口（GLM/DeepSeek/Qwen/Kimi 皆可），只依赖 requests。"""
+"""GLM 调用：走智谱的 OpenAI 兼容 /chat/completions 接口，只依赖 requests。"""
 
 import time
 
@@ -29,28 +29,53 @@ class LLM:
             "temperature": self.temperature,
             "max_tokens": max_tokens,
         }
-        # thinking 是 GLM 专有参数：仅在显式开启时发送，
-        # 其他厂商（DeepSeek/Qwen/OpenAI等）的兼容接口不会收到未知字段
         if self.thinking:
             payload["thinking"] = {"type": "enabled"}
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        last_err = None
+        retries = max(0, int(retries))
+        last_err = "请求失败"
         for attempt in range(retries + 1):
             try:
                 r = requests.post(self.url, headers=headers, json=payload, timeout=self.timeout)
-                if r.status_code in (429, 500, 502, 503):
-                    last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-                    time.sleep(2 * (attempt + 1))
-                    continue
-                r.raise_for_status()
-                body = r.json()
-                from .logutil import track_usage
+            except requests.RequestException as exc:
+                # 异常可能含带凭据的 URL/响应正文，不将其插入日志或上层错误。
+                last_err = type(exc).__name__
+            else:
+                try:
+                    if r.status_code in (429, 500, 502, 503, 504):
+                        last_err = f"HTTP {r.status_code}"
+                    elif not 200 <= r.status_code < 300:
+                        raise RuntimeError(f"GLM 请求失败: HTTP {r.status_code}")
+                    else:
+                        try:
+                            body = r.json()
+                        except ValueError:
+                            raise RuntimeError("GLM 返回无效 JSON") from None
+                        from .logutil import track_usage
 
-                track_usage(self.model, body.get("usage") or {})
-                content = body["choices"][0]["message"]["content"].strip()
-                return content if content else (body["choices"][0]["message"].get("reasoning_content") or "").strip()[:500]
-            except requests.RequestException as e:
-                last_err = str(e)
+                        reported_usage = body.get("usage") if isinstance(body, dict) else None
+                        if reported_usage:
+                            track_usage(self.model, reported_usage)
+                        choices = body.get("choices") if isinstance(body, dict) else None
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                            raise RuntimeError("GLM 返回无效 choices")
+                        choice = choices[0]
+                        finish = choice.get("finish_reason")
+                        if finish == "length":
+                            raise RuntimeError("GLM 回复被截断（length）")
+                        if finish != "stop":
+                            raise RuntimeError("GLM 回复未正常完成")
+                        message = choice.get("message")
+                        content = message.get("content") if isinstance(message, dict) else None
+                        if not isinstance(content, str) or not content.strip():
+                            raise RuntimeError("GLM 返回空或无效 content")
+                        if not reported_usage:
+                            track_usage(self.model, {})
+                        # reasoning_content 永不用于用户可见回答。
+                        return content.strip()
+                finally:
+                    r.close()
+            if attempt < retries:
                 time.sleep(2 * (attempt + 1))
         raise RuntimeError(f"GLM 请求失败（重试 {retries} 次后）: {last_err}")
 

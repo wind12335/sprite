@@ -6,8 +6,10 @@
 
 import asyncio
 import json
+import os
 import random
 import re
+import tempfile
 import time
 from pathlib import Path
 
@@ -74,19 +76,75 @@ def extract_text_and_ats(message) -> tuple[str, list[str]]:
 
 
 def to_data_url(url: str, max_bytes: int = 8 * 1024 * 1024) -> str:
-    """下载QQ图床图片 → base64 data URL（绕开腾讯CDN对外链的鉴权，视觉模型能直接吃）。"""
+    """只下载可信 QQ HTTPS 图床；逐跳检查地址，限制解压后的流式字节数。"""
     import base64
+    import ipaddress
+    import socket
+    from urllib.parse import urljoin, urlsplit
 
     import requests
 
-    r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
-    if len(r.content) > max_bytes:
-        raise ValueError(f"图片过大 {len(r.content)}")
-    mime = r.headers.get("content-type", "image/png").split(";")[0]
-    if not mime.startswith("image/"):
-        mime = "image/png"
-    return f"data:{mime};base64," + base64.b64encode(r.content).decode()
+    if max_bytes <= 0:
+        raise ValueError("图片大小限制无效")
+    roots = ("qpic.cn", "qq.com", "qq.com.cn", "qlogo.cn")
+
+    def validate(target):
+        try:
+            parts = urlsplit(target)
+            host = (parts.hostname or "").lower()
+            if (parts.scheme != "https" or parts.username is not None
+                    or parts.password is not None or parts.port not in (None, 443)
+                    or not any(host == root or host.endswith("." + root) for root in roots)):
+                raise ValueError("不可信的图片地址")
+            addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            if not addresses:
+                raise ValueError("图片域名无有效地址")
+            for item in addresses:
+                ip = ipaddress.ip_address(item[4][0])
+                if not ip.is_global or ip.is_multicast or ip.is_reserved:
+                    raise ValueError("图片地址必须是公网地址")
+        except (OSError, ValueError):
+            raise ValueError("图片地址未通过安全检查") from None
+
+    # 不使用环境代理，防止代理绕过本地 DNS 地址检查。
+    with requests.Session() as session:
+        session.trust_env = False
+        for hop in range(4):
+            validate(url)
+            with session.get(url, timeout=20, stream=True, allow_redirects=False,
+                             headers={"User-Agent": "Mozilla/5.0"}) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = response.headers.get("location")
+                    if not location or hop == 3:
+                        raise ValueError("图片重定向过多或缺少目标")
+                    url = urljoin(url, location)
+                    continue
+                response.raise_for_status()
+                length = response.headers.get("content-length")
+                if length is not None and (int(length) < 0 or int(length) > max_bytes):
+                    raise ValueError("图片过大或长度无效")
+                data = bytearray()
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if len(data) + len(chunk) > max_bytes:
+                        raise ValueError("图片过大")
+                    data.extend(chunk)
+                if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                    mime = "image/png"
+                elif data.startswith(b"\xff\xd8\xff"):
+                    mime = "image/jpeg"
+                elif data[:6] in (b"GIF87a", b"GIF89a"):
+                    mime = "image/gif"
+                elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    mime = "image/webp"
+                else:
+                    raise ValueError("不是支持的图片格式")
+                declared = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                if declared == "image/jpg":
+                    declared = "image/jpeg"
+                if declared != mime:
+                    raise ValueError("图片 MIME 与内容不符")
+                return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+    raise ValueError("图片下载失败")
 
 
 class QqStore:
@@ -94,7 +152,7 @@ class QqStore:
 
     def __init__(self, path: Path = SESSION_FILE, rounds: int = 12):
         self.path = path
-        self.rounds = rounds
+        self.rounds = max(0, int(rounds))
         d = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         today = time.strftime("%Y-%m-%d")
         if d.get("counters", {}).get("date") != today:
@@ -114,7 +172,19 @@ class QqStore:
             "mutes": self.mutes,
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._d, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                             prefix=self.path.name + ".", suffix=".tmp",
+                                             delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(self._d, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def is_muted(self, chat_key: str) -> bool:
         return bool(self.mutes.get("*") or self.mutes.get(chat_key))
@@ -134,10 +204,17 @@ class QqStore:
 
     # ---------- 配额/冷却 ----------
 
+    def _refresh_date(self) -> None:
+        today = time.strftime("%Y-%m-%d")
+        if self.counters.get("date") != today:
+            self.counters = {"date": today, "replies": 0}
+
     def quota_ok(self, limit: int) -> bool:
+        self._refresh_date()
         return self.counters.get("replies", 0) < limit
 
     def bump(self) -> None:
+        self._refresh_date()
         self.counters["replies"] = self.counters.get("replies", 0) + 1
         self.save()
 
@@ -151,12 +228,12 @@ class QqStore:
     # ---------- 会话 ----------
 
     def history(self, chat_key: str) -> list[dict]:
-        return self.sessions.get(chat_key, [])
+        return self.sessions.get(chat_key, [])[-(self.rounds * 2):] if self.rounds else []
 
     def append(self, chat_key: str, role: str, content: str) -> None:
         sess = self.sessions.setdefault(chat_key, [])
         sess.append({"role": role, "content": content, "ts": int(time.time())})
-        self.sessions[chat_key] = sess[-(self.rounds * 2):]
+        self.sessions[chat_key] = sess[-(self.rounds * 2):] if self.rounds else []
         self.save()
 
     def reset(self, chat_key: str) -> None:
@@ -175,7 +252,10 @@ class QqAgent:
         self.screen_llm = screen_llm  # flash路由器（工具决策），None=主模型兼任
         self.cfg = qq_cfg
         self.kb = kb
-        self.store = store or QqStore()
+        self.store = store if store is not None else QqStore(rounds=int(qq_cfg.get("session_rounds", 12)))
+        # 固定分片锁：同会话串行，陌生会话再多也不会增长锁表。
+        self._chat_locks = tuple(asyncio.Lock() for _ in range(64))
+        self._reserved_replies = 0  # 跨会话占位，防止并发透支日配额
         self.vision_llm = vision_llm  # glm-4.6v：看图转写，主脑仍是 llm
         self.self_id = ""  # 从事件里学自己的QQ号
         self.owner = str(qq_cfg.get("owner_qq") or "")  # 主人QQ：人设认知 + 私聊免冷却
@@ -184,171 +264,138 @@ class QqAgent:
     # ---------- 事件入口 ----------
 
     async def on_message(self, ev: dict) -> None:
-        if ev.get("post_type") != "message":
+        if ev.get("post_type") != "message" or ev.get("message_type") not in ("group", "private"):
             return
-        self.self_id = str(ev.get("self_id") or self.self_id)
-        sender = ev.get("sender") or {}
         user_id = str(ev.get("user_id") or "")
+        self.self_id = str(ev.get("self_id") or self.self_id)
         if not user_id or user_id == self.self_id:
             return
-
-        text, ats, images, reply_id = extract_message(ev.get("message"))
-        if not text and not images:
-            return
-        uname = sender.get("card") or sender.get("nickname") or user_id
-        is_owner = bool(self.owner) and user_id == self.owner
-        speaker = "主人" if is_owner else uname
-        is_group = ev.get("message_type") == "group"
+        is_group = ev["message_type"] == "group"
         chat_key = f"g{ev.get('group_id')}" if is_group else f"u{user_id}"
+        async with self._chat_locks[hash(chat_key) % len(self._chat_locks)]:
+            await self._handle_message(ev, chat_key, user_id, is_group)
 
-        # ── 主人口令（仅主人可用，免LLM免冷却免配额，群里不用@也生效）──
+    async def _handle_message(self, ev, chat_key, user_id, is_group) -> None:
+        # 会话准入先于任何发送和主人命令的副作用。
+        if is_group:
+            if not self._group_allowed(int(ev.get("group_id"))):
+                return
+        elif not self.cfg.get("reply_private", True):
+            return
+        text, ats, images, reply_id = extract_message(ev.get("message"))
+        if not text and not images and reply_id is None:
+            return
+        text = sanitize_user_text(text)
+        sender = ev.get("sender") or {}
+        uname = sanitize_user_text(str(sender.get("card") or sender.get("nickname") or user_id))[:80]
+        is_owner = bool(self.owner) and user_id == self.owner
+        speaker = f"{'主人' if is_owner else uname}（QQ {user_id}）"
+
+        # 管理命令免触发/冷却/配额，但不能绕过会话准入。
         if is_owner and text.startswith(("/", "／")):
             cmd_reply = self._owner_command(text.lstrip("／/ ").strip(), chat_key)
             if cmd_reply is not None:
-                if is_group:
-                    await self.client.send_group_text(int(ev.get("group_id")), cmd_reply, at_user=int(user_id))
-                else:
-                    await self.client.send_private_text(int(user_id), cmd_reply)
-                print(f"  [口令] {cmd_reply[:40]}")
+                await self._send_text(ev, user_id, guard_output(cmd_reply, self.persona.get("name", "智谱娘")))
                 return
-
-        # 闭嘴模式：当前会话被闭嘴时不回（主人不受影响）
         if self.store.is_muted(chat_key) and not is_owner:
             return
 
-        # ── 安全层1+2：输入消毒 + 高精度注入硬偏转（不进LLM，零token）──
-        text = sanitize_user_text(text)
-        if not is_owner:
-            hit = detect_injection(text)
-            if hit:
-                import random
-                from ..mind.guard import DEFLECTIONS
-                deflection = random.choice(DEFLECTIONS)
-                if is_group:
-                    await self.client.send_group_text(int(ev.get("group_id")), deflection, at_user=int(user_id))
-                else:
-                    await self.client.send_private_text(int(user_id), deflection)
-                print(f"  [防注入] 已偏转：{text[:30]}…（特征: {hit[:40]}）")
-                return
-
-        # ── 花边播报：/瓜 口令或触发词（素材30分钟缓存，60秒内不重复生成）──
-        gcfg = self.cfg.get("gossip") or {}
-        gk = gcfg.get("keywords") or ["吃瓜", "八卦", "花边"]
-        if gcfg.get("enabled", True) and (text.startswith(("/瓜", "／瓜")) or any(k in text for k in gk)):
-            reply = await self._gossip_reply()
-            if reply:
-                if is_group:
-                    await self.client.send_group_text(int(ev.get("group_id")), reply)
-                else:
-                    await self.client.send_private_text(int(user_id), reply)
-                print(f"  [花边] 已播报（{chat_key}）")
-                return
-
-        # ── 引用原文（群/私聊通用）：被引的原文进她的上下文 ──
-        quote_note, reply_her = "", False
-        if reply_id:
+        quote_note, reply_her, quoted_images = "", False, []
+        if reply_id is not None:
             try:
                 src = await self.client.call("get_msg", {"message_id": reply_id})
                 s_sender = src.get("sender") or {}
-                s_mid = str(s_sender.get("user_id") or "")
-                reply_her = s_mid == self.self_id
+                reply_her = str(s_sender.get("user_id") or "") == self.self_id
                 s_name = "你自己" if reply_her else (s_sender.get("card") or s_sender.get("nickname") or "某人")
-                s_text, _, s_imgs, _ = extract_message(src.get("message"))
-                s_text = (s_text + (" [图]" if s_imgs else "")).strip()
+                s_text, _, quoted_images, _ = extract_message(src.get("message"))
+                s_text = sanitize_user_text(s_text + (" [图]" if quoted_images else ""))
                 if s_text:
                     quote_note = f"[引用{s_name}的话：{s_text[:120]}]"
             except Exception:
                 pass
+        if quoted_images:
+            images = quoted_images  # 明确引用优先，不混入无关的最近群图。
 
         if is_group:
-            group_id = int(ev.get("group_id"))
-            if not self._group_allowed(group_id):
-                return
-            # 首条群消息时缓存自己的昵称（触发判定用；@昵称的纯文本形态也认）
             if not self._bot_nick and self.self_id:
                 try:
                     info = await self.client.call("get_login_info", {})
                     self._bot_nick = info.get("nickname") or ""
                 except Exception:
                     pass
-            hit_at = self.self_id in ats
-            if not hit_at and self._bot_nick and f"@{self._bot_nick}" in text:
-                hit_at = True  # 有的客户端把@当纯文本发，按字面识别
-            kw = self._keyword_hit(text)
-            interject = (
-                random.random() < float(self.cfg.get("random_interject_rate", 0) or 0)
-                if self.cfg.get("random_interject_rate")
-                else False
-            )
-            # 引用回复：目标是"她自己"的消息时视为被点名（quote已在上一步取好原文）
-            # 图片触发（手机端自然姿势，不强制先@再发图）：
-            # 主人裸发图 / 指定群(image_trigger_groups)全员 / 引用她的消息+图
+            hit_at = self.self_id in ats or bool(self._bot_nick and f"@{self._bot_nick}" in text)
+            interject = random.random() < float(self.cfg.get("random_interject_rate", 0) or 0)
             img_trigger = bool(images) and (
-                is_owner
-                or group_id in (self.cfg.get("image_trigger_groups") or [])
-                or reply_her
-            )
-            if not (hit_at or kw or interject or img_trigger or reply_her):
-                print(f"  [群{group_id}] 未触发回复：ats={ats} nick={self._bot_nick} text={text[:30]!r}")
-                # 未被触发也记进会话历史，让上下文连续（但不回复）
-                if text or images:
-                    self.store.append(chat_key, "user", f"{speaker}: {text or '[图片]'}")
+                is_owner or int(ev["group_id"]) in (self.cfg.get("image_trigger_groups") or []) or reply_her)
+            if not (hit_at or self._keyword_hit(text) or interject or img_trigger or reply_her):
+                self.store.append(chat_key, "user", f"{speaker}: {text or '[图片]'}")
                 return
             clean = self._strip_trigger(text) if text else ""
         else:
-            if not self.cfg.get("reply_private", True):
-                return
             clean = text
 
-        if not self.store.quota_ok(int(self.cfg.get("daily_reply_limit", 300))):
-            print(f"  QQ 每日回复配额已满，忽略 {chat_key}")
+        # 检查与发送后的 touch 同处会话锁；全局配额用占位避免跨会话竞争。
+        limit = int(self.cfg.get("daily_reply_limit", 300))
+        if not self.store.quota_ok(limit - self._reserved_replies):
             return
-        # 主人特权：免冷却（普通用户同会话20秒冷却照常）
         if not is_owner and not self.store.cooldown_ok(chat_key, int(self.cfg.get("cooldown_seconds", 20))):
             return
-        if len(clean) > 600:
+        self._reserved_replies += 1
+        try:
+            reply, image_note = None, ""
+            if not is_owner and detect_injection(text):
+                from ..mind.guard import DEFLECTIONS
+                reply = random.choice(DEFLECTIONS)
+            gcfg = self.cfg.get("gossip") or {}
+            gk = gcfg.get("keywords") or ["吃瓜", "八卦", "花边"]
+            if reply is None and gcfg.get("enabled", True) and (
+                    text.startswith(("/瓜", "／瓜")) or any(k in text for k in gk)):
+                reply = await self._gossip_reply()
             clean = clean[:600]
+            if not reply:
+                # 仅明确看图且无引用时回捞同一发送者的图片；普通追问不碰群图。
+                if not images and is_group and reply_id is None and self._image_intent(clean):
+                    recent = await self._find_recent_group_image(int(ev["group_id"]), user_id=user_id)
+                    if recent:
+                        images = [recent]
+                if images and self.vision_llm:
+                    try:
+                        data_urls = await asyncio.to_thread(lambda: [to_data_url(u) for u in images[:2]])
+                        desc = await asyncio.to_thread(
+                            self.vision_llm.chat_vision, data_urls,
+                            VISION_PROMPT.format(question=clean or "用户发来一张图片，没有附加问题"))
+                        image_note = f"[图片内容：{desc}]"
+                    except Exception as exc:
+                        image_note = "[图片（读取失败）]"
+                        print(f"  [视觉] 图片处理失败：{type(exc).__name__}")
+                elif images:
+                    image_note = "[图片]"
+                reply = await self._generate(chat_key, clean or "看看这条", is_owner,
+                                             image_note, quote_note, uname=uname, user_id=user_id)
+            if not isinstance(reply, str) or not reply.strip():
+                raise ValueError("回复内容为空或无效")
+            reply = guard_output(reply.strip(), self.persona.get("name", "智谱娘"))
+            max_chars = max(1, int(self.cfg.get("max_reply_chars", 200)))
+            if len(reply) > max_chars:
+                reply = reply[:max_chars - 1] + "…"
+            await self._send_text(ev, user_id, reply)
+            # 只有平台确认发送成功，才写入成功历史/冷却/配额。异常交给 OneBot，允许重投。
+            self.store.append(chat_key, "user", f"{speaker}: {' '.join(x for x in (image_note, quote_note, clean) if x)}")
+            self.store.append(chat_key, "assistant", reply)
+            self.store.touch(chat_key)
+            self.store.bump()
+        finally:
+            self._reserved_replies -= 1
 
-        # 触发消息本身没图时（群聊）：回看最近群消息，捡最近一张图来识别
-        # （手机端自然姿势：先发图，再 @智谱娘 "这是啥"）
-        if not images and is_group:
-            recent = await self._find_recent_group_image(int(ev.get("group_id")))
-            if recent:
-                images = [recent]
-                print(f"  [视觉] 本条无图，回捞群里最近的图：{recent[:50]}…")
-
-        # 图片理解（两步）：glm-4.6v 看图转写 → 转成文字进入主脑上下文
-        image_note = ""
-        if images and self.vision_llm:
-            try:
-                data_urls = await asyncio.to_thread(
-                    lambda: [to_data_url(u) for u in images[:2]]
-                )
-                desc = await asyncio.to_thread(
-                    self.vision_llm.chat_vision,
-                    data_urls,
-                    VISION_PROMPT.format(question=clean or "用户发来一张图片，没有附加问题"),
-                )
-                image_note = f"[图片内容：{desc}]"
-                print(f"  [视觉] {len(images)}图 → {desc[:60]}…")
-            except Exception as e:
-                image_note = "[图片（读取失败）]"
-                print(f"  [视觉] 图片处理失败：{e!r}")
-        elif images:
-            image_note = "[图片]"
-
-        self.store.append(chat_key, "user", f"{speaker}: {' '.join(x for x in (image_note, quote_note, clean) if x)}")
-        reply = await self._generate(chat_key, clean or "看看这条", is_owner, image_note, quote_note)
-        self.store.append(chat_key, "assistant", reply)
-        self.store.touch(chat_key)
-        self.store.bump()
-
-        if is_group:
-            await self.client.send_group_text(group_id, reply, at_user=int(user_id))
-            print(f"  [群{group_id}] 回复 {speaker}: {reply[:40]}")
+    async def _send_text(self, ev, user_id, text) -> None:
+        if ev["message_type"] == "group":
+            await self.client.send_group_text(int(ev["group_id"]), text, at_user=int(user_id))
         else:
-            await self.client.send_private_text(int(user_id), reply)
-            print(f"  [私聊{user_id}] 回复{'(主人)' if is_owner else ''}: {reply[:40]}")
+            await self.client.send_private_text(int(user_id), text)
+
+    @staticmethod
+    def _image_intent(text: str) -> bool:
+        return bool(re.search(r"看.{0,6}(图|截图|照片)|这[张个幅]?.{0,3}(图|截图|照片)|图[里中上]|识别.{0,4}(图|照片)", text))
 
     # ---------- 内部 ----------
 
@@ -368,8 +415,8 @@ class QqAgent:
             raw = await asyncio.to_thread(
                 build_gossip, None, gcfg.get("subreddit", "MachineLearning"),
                 6, gcfg.get("cache_minutes", 30))
-        except Exception as e:
-            return f"瓜田网络打不通（{e}），晚点再来～"
+        except Exception:
+            return "瓜田网络打不通，晚点再来～"
         if not raw:
             self._gossip_text = "今天暂时没抓到圈内的新鲜瓜，晚点再试～"
             self._gossip_ts = _t.time()
@@ -427,8 +474,11 @@ class QqAgent:
             return "这段会话的上下文已清空捏（知识库还在，只是忘了刚才聊了啥）"
         return None  # 不是口令，走正常对话
 
-    async def _find_recent_group_image(self, group_id: int, lookback: int = 12, within_min: int = 10) -> str | None:
-        """回看群里最近 lookback 条消息，找最近一张别人发的图（within_min 分钟内），没有则 None。"""
+    async def _find_recent_group_image(self, group_id: int, lookback: int = 12, within_min: int = 10,
+                                       user_id: str | None = None) -> str | None:
+        """只回看当前发送者在 within_min 分钟内的图片，不读取其他群友的图。"""
+        if not user_id:
+            return None
         try:
             hist = await self.client.call(
                 "get_group_msg_history", {"group_id": group_id, "count": lookback}
@@ -439,10 +489,10 @@ class QqAgent:
         now = __import__("time").time()
         for m in reversed(msgs):  # 从最新往回找
             sender = str((m.get("sender") or {}).get("user_id") or "")
-            if sender == self.self_id:
+            if sender != str(user_id) or sender == self.self_id:
                 continue
-            if now - float(m.get("time") or now) > within_min * 60:
-                break  # 再往前的更旧，直接停
+            if now - float(m.get("time") or 0) > within_min * 60:
+                continue
             _, _, imgs, _ = extract_message(m.get("message"))
             if imgs:
                 return imgs[0]
@@ -480,7 +530,8 @@ class QqAgent:
         )
 
     async def _generate(self, chat_key: str, text: str, is_owner: bool = False,
-                        image_note: str = "", quote_note: str = "", uname: str = "群友") -> str:
+                        image_note: str = "", quote_note: str = "", uname: str = "群友",
+                        user_id: str = "") -> str:
         from ..mind.guard import SECURITY_PREAMBLE
         system = SECURITY_PREAMBLE.format(name=self.persona.get("name", "智谱娘")) + (
             self.persona.get("system_prompt") or "你是QQ群里的AI群友。") + QQ_SYSTEM_SUFFIX
@@ -496,30 +547,35 @@ class QqAgent:
         from ..housekeep import load_profiles
 
         profile = load_profiles().get(chat_key)
-        if profile:
-            system += f"\n你对本会话的历史印象（此前对话的归档摘要）：{profile.get('summary', '')}"
-        msgs = [{"role": "system", "content": system}]
-        for h in self.store.history(chat_key)[:-1]:  # 最后一条已拼入 user 消息；历史单条截长防膨胀
-            c = h["content"]
-            msgs.append({"role": h["role"], "content": c if len(c) <= 160 else c[:159] + "…"})
+        profile_note = frame_data("是本会话的历史归档摘要", str(profile.get("summary", ""))[:1000]) if profile else ""
+        # 当前发言尚未入库；路由器和最终回答使用同一份有界多轮历史。
+        history = []
+        for h in self.store.history(chat_key)[-24:]:
+            c = h.get("content")
+            if h.get("role") in ("user", "assistant") and isinstance(c, str):
+                history.append({"role": h["role"], "content": c[:500]})
+        msgs = [{"role": "system", "content": system}, *history]
         notes = " ".join(x for x in (image_note, quote_note) if x)
         if notes:
             notes = frame_data("是引用/图片等参考信息", notes)
-        body = (frame_owner("主人", text) if is_owner else frame_user(uname, text))
-        user_content = "\n\n".join(x for x in (notes, body) if x)
+        identity = f"{uname}（QQ {user_id}）" if user_id else uname
+        body = frame_owner(identity, text) if is_owner else frame_user(identity, text)
+        user_content = "\n\n".join(x for x in (profile_note, notes, body) if x)
 
         # ── v2 工具总线：模型自主决定 kb_search/web_search/feed_news ──
         if self.cfg.get("tool_bus", True):
             from ..mind.tools import ToolBus, build_tools
             trace = []
-            bus = ToolBus(self.llm, build_tools(kb=self.kb),
-                          int(self.cfg.get("tool_max_iters", 3)),
+            tools = build_tools(kb=self.kb, web_enabled=self.cfg.get("web_search", True),
+                                feed_enabled=self.cfg.get("feed_enabled", True),
+                                permissions=self.cfg.get("tool_permissions"))
+            bus = ToolBus(self.llm, tools, int(self.cfg.get("tool_max_iters", 3)),
                           router_llm=getattr(self, "screen_llm", None))
-            out = await asyncio.to_thread(bus.run, system, user_content, 600, trace)
-            for name, q, _r in trace:
-                print(f"  [工具] {name}({q[:20]})")
+            out = await asyncio.to_thread(bus.run, system, user_content, 600, trace, history=history)
+            for name, _q, _r in trace:
+                print(f"  [工具] {name}")
             out = guard_output(out, self.persona.get("name", "智谱娘"))
-            limit = int(self.cfg.get("max_reply_chars", 200))
+            limit = max(1, int(self.cfg.get("max_reply_chars", 200)))
             return out if len(out) <= limit else out[: limit - 1] + "…"
 
         kb_raw = self._kb_hint(text)
@@ -541,5 +597,5 @@ class QqAgent:
         # 同步 requests 会卡死事件循环（收不了新消息），必须放线程池跑
         out = await asyncio.to_thread(self.llm.chat, msgs, 300)
         out = guard_output(out, self.persona.get("name", "智谱娘"))
-        limit = int(self.cfg.get("max_reply_chars", 200))
+        limit = max(1, int(self.cfg.get("max_reply_chars", 200)))
         return out if len(out) <= limit else out[: limit - 1] + "…"

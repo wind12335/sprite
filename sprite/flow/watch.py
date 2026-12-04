@@ -203,6 +203,8 @@ class Watcher:
         vision=None
     ):
         self.bili = bili
+        self.vision = vision
+        self.root = ROOT
         self.deep = deep_llm
         self.screen = screen_llm
         self.cfg = watch_cfg
@@ -273,7 +275,8 @@ class Watcher:
             if self.hk_cfg:
                 from ..housekeep import maybe_daily_housekeep
 
-                maybe_daily_housekeep(self.hk_cfg, self.qq_cfg or {}, llm=self.screen)
+                if not self.dry_run:
+                    await asyncio.to_thread(maybe_daily_housekeep, self.hk_cfg, self.qq_cfg or {}, llm=self.screen)
             if once:
                 return
             await asyncio.sleep(_jitter(self.cfg["scan_interval_seconds"]))
@@ -294,13 +297,23 @@ class Watcher:
             key = f"watch:{item['bvid']}"
             if self.mem.is_seen(key):
                 continue
-            # 先标记再处理：即使中途出错也不重复烧配额（每天候选足够多）
-            self.mem.mark_seen(key)
-            self.mem.bump("candidates")
+            token_budget = int(self.cfg.get("daily_token_budget", 0) or 0)
+            if token_budget:
+                from ..logutil import today_usage
+                used = sum(v.get("prompt_tokens", 0) + v.get("completion_tokens", 0)
+                           for v in today_usage().get("models", {}).values())
+                if used >= token_budget:
+                    print("今日 token 预算已用完，停止本轮扫描。")
+                    return
+            if not self.dry_run:
+                self.mem.bump("candidates")
             try:
                 await self._process(item)
             except Exception as e:
                 print(f"  处理 {item['bvid']} 出错：{e}")
+            else:
+                if not self.dry_run:
+                    self.mem.mark_seen(key)
             await asyncio.sleep(_jitter(5))
 
     async def _candidates(self) -> list[dict]:
@@ -423,6 +436,8 @@ class Watcher:
             max_tokens=4000,
         )
         self._save_report(item, report_md, verdict.get("digest", ""))
+        if not self.dry_run:
+            self.mem.mark_seen(f"watch:{item['bvid']}")
 
         cv_url = ""
         if self.cfg.get("publish_article"):

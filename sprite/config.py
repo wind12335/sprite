@@ -108,7 +108,7 @@ DEFAULTS = {
 }
 
 
-def load_config() -> dict:
+def load_config(*, require_llm: bool = True) -> dict:
     cfg = {section: dict(values) for section, values in DEFAULTS.items()}
     if CONFIG_FILE.exists():
         with open(CONFIG_FILE, "rb") as f:
@@ -140,7 +140,10 @@ def load_config() -> dict:
         if not screen.get(k):
             screen[k] = cfg["llm"][k]
 
-    if not cfg["llm"]["api_key"]:
+    cfg["housekeep"].setdefault("report_dir", cfg["watch"]["report_dir"])
+    cfg["housekeep"].setdefault("papers_dir", cfg.get("ingest", {}).get("papers_dir", "data/papers"))
+
+    if require_llm and not cfg["llm"]["api_key"]:
         raise SystemExit(
             "缺少 LLM API Key：请在 config.toml 的 [llm].api_key 填入，"
             "或设置环境变量 GLM_API_KEY。Key 在 https://open.bigmodel.cn 获取。"

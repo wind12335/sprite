@@ -3,7 +3,7 @@
 import asyncio
 
 from ..bili.account import Bili, _rpid
-from ..mind.brain import Memory
+from ..mind.brain import Brain, Memory
 
 
 def _label(text: str, aigc_label: str) -> str:

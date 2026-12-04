@@ -29,6 +29,18 @@ def dir_mb(p: Path) -> float:
 
 
 def prune_sessions(max_age_days: int, owner_qq: str = "", llm=None) -> tuple[int, int]:
+    import fcntl
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(DATA_DIR / "qq.lock", "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0, 0
+        return _prune_sessions(max_age_days, owner_qq, llm)
+
+
+def _prune_sessions(max_age_days: int, owner_qq: str = "", llm=None) -> tuple[int, int]:
     """删除超过 N 天没说话的会话（主人会话豁免）。
 
     MemGPT式归档：删除前若有 llm，用 flash 把会话蒸成一句档案摘要存入
@@ -116,12 +128,24 @@ def notify_owner(text: str, qq_cfg: dict) -> bool:
             ping_interval=15,
         ) as ws:
             client._ws = ws
-            await client.send_private_text(int(owner), text)
+            receiver = asyncio.create_task(client._recv_loop(ws))
+            try:
+                await client.send_private_text(int(owner), text)
+            finally:
+                receiver.cancel()
+                await asyncio.gather(receiver, return_exceptions=True)
 
     try:
         import asyncio
 
-        asyncio.run(_send())
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(_send())
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(lambda: asyncio.run(_send())).result()
         return True
     except Exception:
         return False  # NapCat 没开/没登录，静默
@@ -170,6 +194,10 @@ def run_housekeep(hk_cfg: dict, qq_cfg: dict, llm=None, notify: bool = True) -> 
         )
     else:
         lines.append(f"知识库 {kb_mb:.1f}MB + 字幕原文 {sub_mb:.1f}MB（审计链，正常）")
+
+    papers = ROOT / hk_cfg.get("papers_dir", "data/papers")
+    pdf_mb = dir_mb(papers) if papers.exists() else 0.0
+    lines.append(f"论文原件 {pdf_mb:.1f}MB（保留；桌宠可查看缓存清理预览，不自动删除）")
 
     # NapCat/QQ 目录（程序本体+图片缓存）：账单常规项 + 超阈值提醒清缓存
     napcat_dir = hk_cfg.get("napcat_dir", "/root/Napcat")

@@ -103,7 +103,9 @@ per_user_per_thread = 2           # 同一人同一条评论/动态下最多被�
 [housekeep]
 session_max_age_days = 7    # 超过N天没说话的QQ会话自动清理；清理前用flash蒸成档案摘要存qq_profiles.json（再聊时自动召回），主人会话豁免
 log_max_kb = 2048           # run.log/qq.log 超过此KB自动裁尾
-reports_max_mb = 50         # 知识库(data/reports)超过此MB时在QQ上提醒蒸馏瘦身
+reports_max_mb = 50         # 知识库(data/reports)体积提醒，不会删除资料
+pdf_cache_max_mb = 500       # 桌宠清理预览阈值，不执行删除
+pdf_cache_max_age_days = 90
 napcat_dir = "/root/Napcat"  # NapCat/QQ目录（含图片缓存），账单常规监控项
 napcat_base_mb = 750         # QQ程序本体基线体积，超出部分≈缓存堆积
 napcat_max_mb = 2000         # 总量超过此MB时在QQ账单里提醒触发缓存清理插件
@@ -114,16 +116,6 @@ notify_qq = true            # 保洁账单通过QQ私聊发给主人（NapCat离
 vault_path = ""              # ★想同步就填 vault 路径（WSL视角，如 /mnt/d/note/MyVault）；空=不同步
 subfolder = "AI-Infra"       # 写入 vault 内的子文件夹
 sync = true
-
-# ── 保洁（MemGPT式会话归档/日志轮转/配额提醒）────────────────────
-[housekeep]
-session_max_age_days = 7     # 超龄会话LLM摘要后归档
-log_max_kb = 512             # 日志裁尾阈值(KB)
-reports_max_mb = 50          # 知识库报告目录体积提醒阈值(MB)
-napcat_dir = "/root/Napcat"  # NapCat目录（缓存体积监控）；与 NAPCAT_DIR 环境变量二选一
-napcat_base_mb = 1500        # NapCat体积基线(MB)，低于基线不提醒
-napcat_max_mb = 2000         # NapCat总体积超此MB在QQ里提醒清缓存
-notify_qq = true             # 保洁动作QQ私聊通知主人
 
 # ── 情报摄取 ingest：arXiv+HF日报→PDF；HF博客→资讯报告 ──────────
 [ingest]

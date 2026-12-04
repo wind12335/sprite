@@ -1,163 +1,127 @@
-"""本地知识库：对 data/reports 的解析报告做检索；评论历史用于防重复。
+"""本地报告检索、无损归档与评论去重；无需外部服务。"""
 
-设计：报告即数据库（.md 文件），无外部服务。加载时按 `## ` 分节切块，
-jieba 分词后做 TF-IDF 式加权检索——报告量在千份以内时内存暴力打分足够快。
-"""
-
+import hashlib
 import json
-import math
-import re
-from collections import Counter
+import os
 from pathlib import Path
 
-import jieba
-
 from ..config import DATA_DIR
+from .catalog import Catalog, relative_name, split_sections, tokens
 
 HIST_FILE = DATA_DIR / "comment_history.json"
-
-
-def _tokens(text: str) -> list[str]:
-    # 只要实词：过滤单字符和纯数字/字母噪声
-    return [
-        t
-        for t in jieba.lcut(text)
-        if len(t) > 1 and not re.fullmatch(r"[\dA-Za-z,.;:!?'\"()-]+", t)
-    ]
+_tokens = tokens
 
 
 class Knowledge:
-    """对报告目录建立内存索引；文件变更时自动重建。"""
-
-    def __init__(self, report_dir: Path):
+    def __init__(self, report_dir: Path, db_path: Path | None = None):
         self.report_dir = Path(report_dir)
-        self._chunks: list[dict] = []  # {file, video, section, text, tf}
-        self._df: Counter = Counter()
-        self._stamp: tuple | None = None
+        self.catalog = Catalog(self.report_dir, db_path=db_path)
 
-    # ---------- 索引 ----------
-
-    def _current_stamp(self) -> tuple:
-        files = sorted(self.report_dir.glob("*.md"))
-        return tuple((f.name, f.stat().st_mtime) for f in files if f.exists())
+    _split_sections = staticmethod(split_sections)
 
     def _refresh(self) -> None:
-        stamp = self._current_stamp()
-        if stamp == self._stamp:
-            return
-        chunks, df_counter = [], Counter()
-        for f in sorted(self.report_dir.glob("*.md")):
-            try:
-                raw = f.read_text(encoding="utf-8")
-            except Exception:
-                continue
-            video = ""
-            m = re.match(r"> 《(.+?)》", raw)
-            if m:
-                video = m.group(1)[:50]
-            for sec_title, body in self._split_sections(raw):
-                toks = _tokens(f"{sec_title} {body}")
-                if not toks:
-                    continue
-                chunks.append(
-                    {
-                        "file": f.name,
-                        "video": video,
-                        "section": sec_title,
-                        "text": body,
-                        "tf": Counter(toks),
-                    }
-                )
-                df_counter.update(set(toks))
-        self._chunks = chunks
-        self._df = df_counter
-        self._stamp = stamp
-
-    @staticmethod
-    def _split_sections(raw: str) -> list[tuple[str, str]]:
-        parts = re.split(r"\n(?=## )", raw)
-        out = []
-        for p in parts:
-            m = re.match(r"## (.+)", p)
-            title = m.group(1).strip() if m else "开头"
-            out.append((title, p.strip()[:1200]))
-        return out
-
-    # ---------- 检索 ----------
-
-    def _score(self, chunk: dict, q_tokens: set[str]) -> float:
-        n = len(self._chunks)
-        score = 0.0
-        for t in q_tokens:
-            tf = chunk["tf"].get(t, 0)
-            if not tf:
-                continue
-            idf = math.log(1 + n / max(self._df.get(t, 0), 1))
-            in_title = t in chunk["section"] or t in chunk["video"]
-            score += (1 + math.log(tf)) * idf * (2.0 if in_title else 1.0)
-        return score
+        self.catalog.refresh()
 
     def maybe_refresh(self):
-        """热更新：目录文件数变化时自动重建索引（新报告/综述无需重启即可被检索）。"""
-        n = len(list(self.report_dir.glob("*.md")))
-        if n != getattr(self, "_n_files", -1):
-            self.__init__(self.report_dir)
-            self._n_files = n
+        self._refresh()
 
     def search(self, query: str, k: int = 3, exclude_file: str | None = None) -> list[dict]:
-        self._refresh()
-        q_tokens = set(_tokens(query))
-        if not q_tokens or not self._chunks:
+        if k <= 0:
             return []
-        scored = []
-        for c in self._chunks:
-            if exclude_file and c["file"] == exclude_file:
-                continue
-            score = self._score(c, q_tokens)
-            if score > 0:
-                scored.append((score, c))
-        scored.sort(key=lambda x: -x[0])
-        return [
-            {
-                "file": c["file"],
-                "video": c["video"],
-                "section": c["section"],
-                "text": c["text"][:600],
-                "score": round(s, 2),
-            }
-            for s, c in scored[:k]
-        ]
+        rows = self.catalog.ranked_chunks(query, exclude_file)
+        first, rest, seen = [], [], set()
+        for row in rows:
+            # Identical cross-day copies of one source should not crowd out other sources.
+            key = (row["source_id"], row["content_hash"])
+            if key not in seen:
+                seen.add(key)
+                first.append(row)
+            else:
+                rest.append(row)
+        selected = (first + rest)[:k]
+        if selected:
+            self.catalog.touch(row["doc_id"] for row in selected)
+        return [{"file": row["relative_path"], "video": row["title"], "section": row["section"],
+                 "text": row["text"], "score": round(row["score"], 8),
+                 "document_id": row["doc_id"], "title": row["title"],
+                 "source_id": row["source_id"], "archived": bool(row["archived"])} for row in selected]
 
     def matched_files(self, query: str) -> list[tuple[float, str]]:
-        """与主题相关的原始报告文件（按累计相关度降序）；综述文件(distill_*)不算源文件。"""
-        self._refresh()
-        q_tokens = set(_tokens(query))
-        if not q_tokens or not self._chunks:
-            return []
-        file_scores: dict[str, float] = {}
-        for c in self._chunks:
-            if c["file"].startswith("distill_"):
+        scores = {}
+        for row in self.catalog.ranked_chunks(query):
+            if row["kind"] == "summary" or Path(row["relative_path"]).name.startswith("distill_"):
                 continue
-            s = self._score(c, q_tokens)
-            if s > 0:
-                file_scores[c["file"]] = file_scores.get(c["file"], 0.0) + s
-        return sorted(((v, k) for k, v in file_scores.items()), reverse=True)
+            path = row["relative_path"]
+            scores[path] = scores.get(path, 0.0) + row["score"]
+        return sorted(((score, path) for path, score in scores.items()), reverse=True)
 
     def size(self) -> int:
-        self._refresh()
-        return len(self._chunks)
+        return self.catalog.stats()["chunks"]
+
+    def documents(self, query: str = "", limit: int = 100) -> list[dict]:
+        return self.catalog.documents(query, limit)
+
+    def stats(self) -> dict:
+        return self.catalog.stats()
+
+    def set_pinned(self, document_id: str, pinned: bool) -> bool:
+        return self.catalog.set_pinned(document_id, pinned)
+
+    def document(self, document_id: str) -> dict | None:
+        return self.catalog.document(document_id)
+
+    def has_paper(self, stem: str) -> bool:
+        return self.catalog.has_paper(stem)
+
+
+def _safe_report_path(root: Path, name: str) -> Path:
+    relative = relative_name(name)
+    path = root / relative
+    if not path.resolve().is_relative_to(root):
+        raise ValueError("报告路径不能逃逸 report_dir")
+    parts = Path(relative).parts
+    if any((root / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)):
+        raise ValueError("归档路径不能包含符号链接")
+    return path
 
 
 def archive_reports(report_dir: Path, files: list[str]) -> list[str]:
-    """把原始报告移入 archive/ 子目录：知识库索引(glob不递归)自动瘦身，原文保留可找回。"""
-    arch = Path(report_dir) / "archive"
-    arch.mkdir(parents=True, exist_ok=True)
+    """返回 archive/ 内相对路径；不覆盖任何目标，已归档文件原样返回。"""
+    root = Path(report_dir).resolve()
+    # Validate the entire request before moving anything.
+    sources = [_safe_report_path(root, name) for name in files]
+    archive = _safe_report_path(root, "archive")
     moved = []
-    for f in files:
-        src = Path(report_dir) / f
-        if src.exists():
-            src.rename(arch / f)
-            moved.append(f)
+    for src in sources:
+        if not src.is_file() or src.with_suffix(".dossier.json").is_file():
+            continue
+        relative = src.relative_to(root)
+        if relative.parts[0] == "archive":
+            moved.append(relative.as_posix())
+            continue
+        destination = _safe_report_path(root, (Path("archive") / relative).as_posix())
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        digest = None
+        attempt = 0
+        while True:
+            try:
+                # link is atomic and fails if the target exists, unlike POSIX rename.
+                os.link(src, destination, follow_symlinks=False)
+                break
+            except FileExistsError:
+                if digest is None:
+                    digest = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+                attempt += 1
+                suffix = "" if attempt == 1 else f"-{attempt}"
+                destination = archive / relative.parent / f"{src.stem}-{digest}{suffix}{src.suffix}"
+                _safe_report_path(root, destination.relative_to(root).as_posix())
+        # Do not unlink a replacement concurrently written at the old path.
+        try:
+            if src.samefile(destination):
+                src.unlink()
+        except FileNotFoundError:
+            pass
+        moved.append(destination.relative_to(root).as_posix())
     return moved
 
 
@@ -208,7 +172,8 @@ class CommentHistory:
             return []
         scored = []
         for it in self._items:
-            its = set(it.get("tokens") or _tokens(it["text"]))
+            # Old histories used a different tokenizer; retokenize on read, not on disk.
+            its = set(_tokens(it["text"]))
             overlap = len(q & its)
             if overlap:
                 scored.append((overlap, it))

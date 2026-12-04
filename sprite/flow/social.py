@@ -60,6 +60,9 @@ class DynamicHistory:
             return
         self._items.append({"dyn_id": int(dyn_id), "text": text[:200], "ts": int(time.time())})
         self._items = self._items[-100:]
+        self.save()
+
+    def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -145,14 +148,13 @@ class SocialReplier:
                 self.mem.mark_seen(key)
                 print(f"  @{uname} 已达每线程回复上限，沉默处理")
                 continue
-            # 防杠：被杠第二次直接礼貌收尾话术（不再走LLM自由发挥）
+            if not self.mem.quota_ok("thread_reply", int(self.safety.get("reply_in_thread_daily_limit", 10))):
+                print("  今日楼中楼回复配额已满。")
+                return
             if count == int(self.safety.get("per_user_per_thread", 2)) - 1:
                 reply = "有道理，你觉得对就好捏，这块我再去补补课～"
             else:
-                if not self.mem.quota_ok("thread_reply", int(self.safety.get("reply_in_thread_daily_limit", 10))):
-                    print("  今日楼中楼回复配额已满。")
-                    return
-                reply = self._gen_reply(e.get("video", ""), e.get("text", ""), uname, text)
+                reply = await asyncio.to_thread(self._gen_reply, e.get("video", ""), e.get("text", ""), uname, text)
             if self.dry_run:
                 print(f"  【DRY-RUN】回复 @{uname}（楼中楼）：{reply}")
                 continue  # 预演不留副作用：不写去重标记
@@ -193,6 +195,11 @@ class SocialReplier:
                     if self.mem.is_seen(key):
                         continue
                     mid = str(c["member"]["mid"])
+                    if self.my_mid and mid == self.my_mid:
+                        continue
+                    count = d.setdefault("replied", {}).get(mid, 0)
+                    if count >= int(self.safety.get("per_user_per_thread", 2)):
+                        continue
                     uname = c["member"]["uname"]
                     text = (c.get("content") or {}).get("message", "").strip()
                     if not text:
@@ -200,7 +207,7 @@ class SocialReplier:
                         continue
                     if not self.mem.quota_ok("thread_reply", int(self.safety.get("reply_in_thread_daily_limit", 10))):
                         return
-                    reply = self._gen_reply("我的动态", d.get("text", ""), uname, text)
+                    reply = await asyncio.to_thread(self._gen_reply, "我的动态", d.get("text", ""), uname, text)
                     if self.dry_run:
                         print(f"  【DRY-RUN】回复动态评论 @{uname}：{reply}")
                         continue  # 预演不留副作用
@@ -212,6 +219,8 @@ class SocialReplier:
                         credential=self.bili.cred,
                     )
                     self.mem.bump("thread_reply")
+                    d.setdefault("replied", {})[mid] = count + 1
+                    self.dyn_hist.save()
                     print(f"  已回复动态评论 @{uname}：{reply[:40]}")
                     self.mem.mark_seen(key)
                     await asyncio.sleep(random.uniform(20, 45))

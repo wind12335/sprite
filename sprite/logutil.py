@@ -6,6 +6,8 @@ import fcntl
 import json
 import os
 import sys
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 from .config import DATA_DIR
@@ -30,35 +32,65 @@ def install_timestamped_print() -> None:
 
 # ---------- token 记账 ----------
 
+def _token_count(value):
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+@contextmanager
+def _usage_db():
+    USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(USAGE_FILE.with_suffix(".sqlite3"), timeout=15)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS usage (
+                day TEXT NOT NULL, model TEXT NOT NULL, calls INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+                PRIMARY KEY(day, model));
+            CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY);
+        """)
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM usage_meta WHERE key='legacy_imported'").fetchone():
+            try:
+                legacy = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                legacy = {}
+            if isinstance(legacy, dict) and legacy.get("date") and isinstance(legacy.get("models"), dict):
+                for model, counts in legacy["models"].items():
+                    if isinstance(counts, dict):
+                        db.execute("INSERT OR IGNORE INTO usage VALUES (?,?,?,?,?)",
+                                   (legacy["date"], model, _token_count(counts.get("calls")),
+                                    _token_count(counts.get("prompt_tokens")),
+                                    _token_count(counts.get("completion_tokens"))))
+            db.execute("INSERT INTO usage_meta VALUES ('legacy_imported')")
+        db.commit()
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
 def track_usage(model: str, usage: dict) -> None:
-    """记录一次 LLM 调用的 token 消耗，按天/按模型累计到 data/token_usage.json。"""
     if not isinstance(usage, dict):
         return
-    today = str(datetime.date.today())
-    data = {}
-    if USAGE_FILE.exists():
-        try:
-            data = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            data = {}
-    if data.get("date") != today:
-        data = {"date": today, "models": {}}
-    m = data["models"].setdefault(model, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
-    m["calls"] += 1
-    m["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
-    m["completion_tokens"] += int(usage.get("completion_tokens") or 0)
-    USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    USAGE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _usage_db() as db:
+        db.execute("INSERT INTO usage VALUES (?,?,1,?,?) ON CONFLICT(day,model) DO UPDATE SET "
+                   "calls=calls+1, prompt_tokens=prompt_tokens+excluded.prompt_tokens, "
+                   "completion_tokens=completion_tokens+excluded.completion_tokens",
+                   (str(datetime.date.today()), model, _token_count(usage.get("prompt_tokens")),
+                    _token_count(usage.get("completion_tokens"))))
 
 
 def today_usage() -> dict:
-    if not USAGE_FILE.exists():
-        return {"date": str(datetime.date.today()), "models": {}}
-    try:
-        d = json.loads(USAGE_FILE.read_text(encoding="utf-8"))
-        return d if d.get("date") == str(datetime.date.today()) else {"date": str(datetime.date.today()), "models": {}}
-    except Exception:
-        return {"date": str(datetime.date.today()), "models": {}}
+    today = str(datetime.date.today())
+    with _usage_db() as db:
+        models = {row[0]: {"calls": row[1], "prompt_tokens": row[2], "completion_tokens": row[3]}
+                  for row in db.execute("SELECT model,calls,prompt_tokens,completion_tokens "
+                                        "FROM usage WHERE day=? ORDER BY model", (today,))}
+    return {"date": today, "models": models}
 
 
 def usage_summary() -> str:
@@ -90,22 +122,32 @@ def strip_mentions(text: str) -> str:
 
 # ---------- 进程锁 ----------
 
-_lock_handle = None  # 必须持有文件对象引用：fd 关闭（含GC回收）的瞬间锁就释放
+_lock_handles = []  # 持有文件描述符，直到进程结束才释放 flock。
 
 
 def acquire_lock(name: str = "sprite") -> None:
     """独占文件锁：防止双开导致重复发布。不同入口可用不同 name 互不阻塞。"""
-    global _lock_handle
+    if name in ("qq", "sprite"):
+        from .platforms import AlreadyRunning, acquire_platform_locks
+
+        try:
+            _lock_handles.extend(acquire_platform_locks("qq" if name == "qq" else "bilibili", DATA_DIR.parent))
+        except AlreadyRunning as error:
+            _orig_print(str(error))
+            sys.exit(1)
+        return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    lock_path = LOCK_FILE if name == "sprite" else DATA_DIR / f"{name}.lock"
-    f = open(lock_path, "w")
+    lock_path = DATA_DIR / f"{name}.lock"
+    f = open(lock_path, "a+")
     try:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         f.close()
         _orig_print(f"⛔ 已有 {name} 实例在运行（{lock_path.name} 被占用）。")
-        _orig_print("   若确认没有实例在跑，可删除该文件后重试。")
+        _orig_print("   请等待该任务退出；不要删除仍被占用的锁文件。")
         sys.exit(1)
+    f.seek(0)
+    f.truncate()
     f.write(f"{os.getpid()} {datetime.datetime.now().isoformat()}\n")
     f.flush()
-    _lock_handle = f  # 模块级引用保活，进程退出时自动释放锁
+    _lock_handles.append(f)

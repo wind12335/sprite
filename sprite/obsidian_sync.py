@@ -26,7 +26,10 @@ def sync_to_obsidian(file_path: Path, tags: list[str] | None = None, source: str
     if not cfg.get("sync", True):
         return None
 
-    vault = Path(cfg.get("vault_path", ""))
+    vault_path = str(cfg.get("vault_path") or "").strip()
+    if not vault_path:
+        return None
+    vault = Path(vault_path)
     subfolder = cfg.get("subfolder", "AI-Infra")
     target_dir = vault / subfolder
     if not vault.exists():

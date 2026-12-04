@@ -17,16 +17,25 @@
 import argparse
 import asyncio
 import inspect
+import signal
 import sys
 from pathlib import Path
 
 from sprite.bili import Bili, load_credential, qr_login
 from sprite.config import ROOT, load_config
+from sprite.document_workflow import (
+    SourceChangedError, atomic_write_text,
+    generate_summary, original_reports,
+    pending_pdfs, read_original_sources, read_sources, refresh_summary_sources, relocate_sources,
+    save_original_text, sha256_file, shelve_pdf, summary_is_current,
+)
 from sprite.flow import Watcher, reply_loop
 from sprite.flow.runner import _label
 from sprite.llm import LLM
+from sprite.paper_dossier import build_dossier
 from sprite.logutil import acquire_lock, install_timestamped_print, usage_summary
 from sprite.mind import Brain, CommentHistory, Knowledge, Memory, archive_reports
+from sprite.platforms import command_platform, finish_platform, report_state
 
 
 def build_brain(cfg: dict) -> Brain:
@@ -196,51 +205,42 @@ DISTILL_PROMPT = """你是一名整理知识库的工程师。下面是同一主
 
 
 def cmd_distill(args) -> None:
-    """蒸馏：把某主题的多份笔记总结成一篇综述；--prune 把原文归档出索引。"""
+    """蒸馏原始笔记；归档仅移动原文，归档内容仍可检索。"""
     import datetime
     import re as _re
 
+    if args.max_files < 1:
+        sys.exit("--max-files 必须大于零。")
     cfg = load_config()
     llm_cfg = cfg["llm"]
     report_dir = ROOT / cfg["watch"]["report_dir"]
     kb = Knowledge(report_dir)
-
-    scored = kb.matched_files(args.topic)
+    scored = [(score, name) for score, name in kb.matched_files(args.topic)
+              if not Path(name).name.startswith("distill_")]
     if not scored:
         sys.exit(f"知识库里没有和「{args.topic}」相关的笔记（先跑几轮 watch 积累）。")
-    picked = [f for _, f in scored[: args.max_files]]
-    print(f"「{args.topic}」匹配到 {len(scored)} 份笔记，取相关度最高的 {len(picked)} 份蒸馏：")
-    for s, f in scored[: len(picked)]:
-        print(f"  [{s:.1f}] {f}")
-    if len(scored) > len(picked):
-        print(f"  （另有 {len(scored) - len(picked)} 份相关度较低未纳入）")
-
-    corpus = "\n\n=====\n\n".join(
-        f"【文件：{f}】\n{(report_dir / f).read_text(encoding='utf-8')}" for f in picked
-    )
-    deep = LLM(
-        llm_cfg["base_url"], llm_cfg["api_key"], llm_cfg["model"],
-        llm_cfg["temperature"], llm_cfg.get("thinking", False),
-        timeout=300,  # 大语料+长输出，给足生成时间
-    )
-    print(f"语料 {len(corpus)} 字，glm-5.3 生成综述中（可能要1-2分钟）…")
-    out = deep.chat(
-        [{"role": "user", "content": DISTILL_PROMPT.format(topic=args.topic, corpus=corpus)}],
-        max_tokens=6000,
-    )
-
+    picked = [name for _, name in scored[:args.max_files]]
+    selection = read_sources(report_dir, picked)
+    print(f"「{args.topic}」匹配 {len(scored)} 份，取 {len(picked)} 份完整原文蒸馏：")
+    for score, name in scored[:len(picked)]:
+        print(f"  [{score:.1f}] {name}")
+    deep = LLM(llm_cfg["base_url"], llm_cfg["api_key"], llm_cfg["model"],
+               llm_cfg["temperature"], llm_cfg.get("thinking", False), timeout=300)
     topic_tag = _re.sub(r"[^\w\u4e00-\u9fff-]+", "_", args.topic)[:30]
     date = datetime.date.today()
-    header = f"> 《综述：{args.topic}》（由 {len(picked)} 份笔记蒸馏，{date}）\n\n"
     path = report_dir / f"distill_{date}_{topic_tag}.md"
-    report_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(header + out + "\n", encoding="utf-8")
-    print(f"\n✅ 综述已生成：{path}")
-
+    header = f"> 《综述：{args.topic}》（由 {len(picked)} 份笔记蒸馏，{date}）\n\n"
+    generated, sources = generate_summary(
+        report_dir, path, lambda: relocate_sources(report_dir, selection), deep,
+        DISTILL_PROMPT.format(topic=args.topic, corpus=""), header=header,
+    )
+    print(f"综述{'已生成' if generated else '输入未变，跳过模型调用'}：{path}")
     if args.prune:
-        moved = archive_reports(report_dir, picked)
-        print(f"已归档 {len(moved)} 份原始笔记 → data/reports/archive/（索引自动瘦身，原文保留）")
-        print("确认综述质量没问题后，想彻底删除：rm -rf data/reports/archive/")
+        sources = relocate_sources(report_dir, sources)
+        active = [s.path for s in sources if Path(s.path).parts[0] != "archive"]
+        moved = archive_reports(report_dir, active)
+        refresh_summary_sources(report_dir, path)
+        print(f"已归档 {len(moved)} 份原始笔记；全部原文保留且仍可检索。")
 
 
 async def cmd_social(args) -> None:
@@ -275,14 +275,14 @@ def _read_napcat_ws_token() -> str:
     import subprocess as _sp
 
     r = _sp.run(
-        ["sudo", "find", f"{_os.environ.get('NAPCAT_DIR', '/root/Napcat')}/opt/QQ/resources/app/app_launcher/napcat/config/",
+        ["sudo", "-n", "find", f"{_os.environ.get('NAPCAT_DIR', '/root/Napcat')}/opt/QQ/resources/app/app_launcher/napcat/config/",
          "-name", "onebot11_*.json"],
         capture_output=True, text=True, timeout=10,
     )
     for f in (r.stdout or "").strip().split("\n"):
         if not f:
             continue
-        r2 = _sp.run(["sudo", "cat", f], capture_output=True, text=True, timeout=10)
+        r2 = _sp.run(["sudo", "-n", "cat", f], capture_output=True, text=True, timeout=10)
         try:
             data = _json.loads(r2.stdout)
             for s in data.get("network", {}).get("websocketServers", []):
@@ -311,10 +311,26 @@ async def cmd_qq(_args) -> None:
     if not token:
         token = _read_napcat_ws_token()
         if token:
-            print(f"✓ 自动读取到 NapCat WebSocket Token: {token[:6]}…")
+            print("已自动读取 NapCat WebSocket Token（不输出凭据）。")
     qq_cfg["access_token"] = token
     kb = Knowledge(ROOT / cfg["watch"]["report_dir"])
-    client = OneBotClient(qq_cfg["ws_url"], None, access_token=qq_cfg.get("access_token", ""))
+    from sprite.housekeep import maybe_daily_housekeep
+
+    housekeeping = None
+
+    async def maintain():
+        try:
+            await asyncio.to_thread(maybe_daily_housekeep, cfg["housekeep"], qq_cfg, llm=llm)
+        except Exception as error:
+            print(f"QQ 保洁未完成（{type(error).__name__}）")
+
+    def on_state(state, message):
+        nonlocal housekeeping
+        report_state("qq", state, message)
+        if state == "running" and housekeeping is None:
+            housekeeping = asyncio.create_task(maintain())
+
+    client = OneBotClient(qq_cfg["ws_url"], None, access_token=qq_cfg.get("access_token", ""), on_state=on_state)
     vision_llm = None
     if qq_cfg.get("vision_model"):
         vision_llm = LLM(llm_cfg["base_url"], llm_cfg["api_key"], qq_cfg["vision_model"],
@@ -326,15 +342,16 @@ async def cmd_qq(_args) -> None:
                      sc.get("temperature", 0.2), False, timeout=60)
     agent = QqAgent(client, llm, cfg["persona"], qq_cfg, kb=kb, vision_llm=vision_llm, screen_llm=screen_llm)
     client.on_message = agent.on_message
-    print(f"智谱娘 QQ 模式：{qq_cfg['ws_url']}（Ctrl+C 退出，断线自动重连）")
+    print("QQ 模式启动（Ctrl+C 退出，网络断线自动重连，认证失效需重新登录）")
     print(f"触发方式：群里@她 / 说「{cfg['persona'].get('name', '')}」/ 私聊直接说；知识库 {kb.size()} 块已挂载")
     if vision_llm:
         print(f"图片理解：已启用（{qq_cfg['vision_model']}）——发截图她能看")
-    # 启动时顺手做一次当日保洁（含旧会话归档清理，结果会QQ通知主人）
-    from sprite.housekeep import maybe_daily_housekeep
-
-    maybe_daily_housekeep(cfg["housekeep"], qq_cfg, llm=llm)
-    await client.run()
+    try:
+        await client.run()
+    finally:
+        if housekeeping is not None:
+            housekeeping.cancel()
+            await asyncio.gather(housekeeping, return_exceptions=True)
 
 
 
@@ -350,90 +367,63 @@ PAPER_PROMPT = """你是资深AI研究员。对下面这篇论文写一份深度
 
 要求：忠实于论文内容，不编造；术语首次出现给一句解释；具体数字保留精度。
 
-论文全文（可能截断）：
+论文全文（长文按完整分块归纳）：
 {text}"""
 
 
-def _shelve_pdf(pdf: Path, papers_dir: Path) -> None:
-    """已消化的PDF移入 papers/absorbed/：活跃目录只剩待处理队列，原件可追溯。"""
-    try:
-        if papers_dir.resolve() in pdf.resolve().parents:
-            dest = papers_dir / "absorbed"
-            dest.mkdir(exist_ok=True)
-            pdf.rename(dest / pdf.name)
-    except Exception:
-        pass  # 移动失败不影响主流程
+def _shelve_pdf(pdf: Path, papers_dir: Path) -> Path:
+    """无损归档；同名文件添加内容哈希后缀，归档失败必须可见。"""
+    return shelve_pdf(pdf, papers_dir)
 
 
 def cmd_paper(args) -> None:
-    """论文入库：PDF → pdftotext提取 → LLM解析 → 知识库 + Obsidian。
-    不带参数=吸收 data/papers 整个目录（已解析过的自动跳过）；也可显式指定PDF路径。"""
+    """PDF → 逐页详细知识稿及校验清单；阻断或失败时保留待处理原件。"""
     import subprocess as _sp
 
     from sprite.obsidian_sync import sync_to_obsidian
 
     cfg = load_config()
-    if not args.files:
-        papers_dir = ROOT / (cfg.get("ingest") or {}).get("papers_dir", "data/papers")
-        args.files = sorted(str(f) for f in papers_dir.glob("*.pdf")) if papers_dir.exists() else []
-        if not args.files:
-            sys.exit(f"{papers_dir} 里没有PDF。先点「📥 抓新论文」，或把PDF放进去。")
+    papers_dir = ROOT / (cfg.get("ingest") or {}).get("papers_dir", "data/papers")
+    files = args.files or pending_pdfs(papers_dir)
+    if not files:
+        sys.exit(f"{papers_dir} 里没有待处理 PDF。")
     llm_cfg = cfg["llm"]
     deep = LLM(llm_cfg["base_url"], llm_cfg["api_key"], llm_cfg["model"],
                llm_cfg["temperature"], llm_cfg.get("thinking", False), timeout=300)
     report_dir = ROOT / cfg["watch"]["report_dir"]
-
-    for pdf_path in args.files:
-        pdf = Path(pdf_path)
-        if not pdf.exists():
-            print(f"❌ 找不到 {pdf_path}")
-            continue
-        # 防重复解析：任何日期下已有同编号的论文笔记就跳过（跨天重复抓取的场景）
-        papers_dir = ROOT / (cfg.get("ingest") or {}).get("papers_dir", "data/papers")
-        if list(report_dir.glob(f"*paper_{pdf.stem[:40]}.md")):
-            print(f"  ↷ {pdf.name} 已有解析笔记，跳过并归档")
-            _shelve_pdf(pdf, papers_dir)
-            continue
-        print(f"\n═══ 解析 {pdf.name} ═══")
+    failures = 0
+    for pdf_path in files:
+        pdf = Path(pdf_path).resolve()
         try:
-            r = _sp.run(["pdftotext", "-l", "100", str(pdf), "-"],
-                        capture_output=True, text=True, timeout=60)
-            text = r.stdout.strip()
+            print(f"逐页解析 {pdf.name}…")
+            result = build_dossier(pdf, report_dir, deep)
+            out = Path(result["path"])
+            digest = result["pdf_sha256"]
+            if sha256_file(pdf) != digest or sha256_file(out) != result["report_sha256"]:
+                raise SourceChangedError("详细稿生成后来源/报告变化，保留待处理原件")
+            print(f"知识库{'（校验通过，复用）' if result['reused'] else ''}：{out}")
+            for warning in result["warnings"]:
+                print(f"核对提示：{warning}")
             title = pdf.stem.replace("_", " ").replace("-", " ").title()
-            if not text:
-                print("  ❌ PDF无文本层（可能是扫描件），跳过")
+            obs = sync_to_obsidian(out, tags=["paper"] + title.lower().split()[:5],
+                                   source=pdf.stem, doc_type="paper-analysis")
+            if obs:
+                print(f"Obsidian：{obs}")
+            if result["blockers"]:
+                failures += 1
+                for blocker in result["blockers"]:
+                    print(f"保留原 PDF：{pdf.name}：{blocker}", file=sys.stderr)
                 continue
-        except Exception as e:
-            print(f"  ❌ PDF读取失败: {e}")
-            continue
-
-        # 截断保护（大上下文模型也够呛，400k字符以上截断）
-        if len(text) > 400_000:
-            text = text[:400_000] + "\n…（过长截断）"
-        print(f"  提取 {len(text)} 字，LLM解析中…")
-
-        report = deep.chat(
-            [{"role": "user", "content": PAPER_PROMPT.format(title=title, text=text)}],
-            max_tokens=6000,
-        )
-
-        # 保存到知识库
-        today = __import__("datetime").date.today()
-        out = report_dir / f"{today}_paper_{pdf.stem[:40]}.md"
-        report_dir.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            f"> 论文：{title}\n> 文件：{pdf.name}\n\n{report}\n", encoding="utf-8"
-        )
-        print(f"  ✅ 知识库：{out}")
-
-        # 同步到 Obsidian
-        obs = sync_to_obsidian(out, tags=["paper"] + title.lower().split()[:5],
-                               source=pdf.stem, doc_type="paper-analysis")
-        if obs:
-            print(f"  ✅ Obsidian：{obs}")
-        _shelve_pdf(pdf, papers_dir)  # 消化完归档，活跃目录保持纯队列
-
+            if sha256_file(pdf) != digest or sha256_file(out) != result["report_sha256"]:
+                raise SourceChangedError("归档前 PDF/报告已变化，保留待处理原件")
+            _shelve_pdf(pdf, papers_dir)
+        except (OSError, UnicodeError, ValueError, RuntimeError, _sp.SubprocessError) as exc:
+            failures += 1
+            print(f"论文处理失败：{pdf.name}：{exc}", file=sys.stderr)
     print(f"\n今日 token：{usage_summary()}")
+    if failures:
+        print(f"{failures} 个论文任务失败或需人工核对，原件保留。", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def cmd_ingest(args) -> None:
@@ -452,10 +442,10 @@ def cmd_ingest(args) -> None:
 
     seen = set()
     if seen_f.exists():
-        try:
-            seen = set(_json.loads(seen_f.read_text()))
-        except Exception:
-            pass
+        previous = _json.loads(seen_f.read_text(encoding="utf-8"))
+        if not isinstance(previous, list) or not all(isinstance(item, str) for item in previous):
+            raise ValueError("ingest_seen.json 格式错误；保留原文件，不重置历史。")
+        seen = set(previous)
 
     print(f"[ingest] arXiv 检索（近{days}天）：{' / '.join(keywords[:6])}")
     papers = fetch_arxiv(keywords, days=days)
@@ -467,7 +457,7 @@ def cmd_ingest(args) -> None:
         merged.setdefault(p["id"], p)
 
     got = download_pdfs(list(merged.values()), papers_dir, seen, ing.get("max_download", 5))
-    seen_f.write_text(_json.dumps(sorted(seen)[-2000:]))
+    atomic_write_text(seen_f, _json.dumps(sorted(seen), ensure_ascii=False) + "\n")
     print(f"[ingest] ✅ 新下载 {len(got)} 篇 → {papers_dir}")
 
     if ing.get("hf_blog", True):
@@ -477,12 +467,16 @@ def cmd_ingest(args) -> None:
             out = ROOT / cfg["watch"]["report_dir"] / f"{today}_hf资讯.md"
             out.parent.mkdir(parents=True, exist_ok=True)
             body = "\n".join(f"- [{p['title']}]({p['link']})" for p in posts)
-            out.write_text(f"> HF 官方博客近5篇（{today}，ingest 自动抓取）\n\n{body}\n", encoding="utf-8")
+            out = save_original_text(out, f"> HF 官方博客近5篇（{today}，ingest 自动抓取）\n\n{body}\n")
             print(f"[ingest] ✅ 资讯报告：{out}")
 
-    if args.absorb and got:
-        print("[ingest] --absorb：转入论文解析管线…")
-        cmd_paper(argparse.Namespace(files=[str(f) for _, f in got]))
+    if args.absorb:
+        pending = sorted(set(pending_pdfs(papers_dir)) | {Path(f) for _, f in got})
+        if pending:
+            print(f"[ingest] --absorb：解析 {len(pending)} 份待处理 PDF（含此前失败项）…")
+            cmd_paper(argparse.Namespace(files=[str(f) for f in pending]))
+        else:
+            print("[ingest] 没有待吸收的 PDF。")
     elif got:
         print("[ingest] 加 --absorb 可直接解析入库（耗token）")
 
@@ -569,7 +563,7 @@ def cmd_gossip(args) -> None:
 
 
 def _undigested_dates(report_dir, skip=(), days=7):
-    """近N天内：有报告但还没生成综述的日期 → [(日期, 报告数), ...]。"""
+    """近 N 天中缺少有效综述的日期（含归档来源和综述后新增的原文）。"""
     import datetime
     found = []
     today = datetime.date.today()
@@ -577,25 +571,20 @@ def _undigested_dates(report_dir, skip=(), days=7):
         ds = str(today - datetime.timedelta(days=i))
         if ds in skip:
             continue
-        n = [f for f in report_dir.glob(f"{ds}_*.md") if not f.name.startswith("distill_")]
-        if n and not (report_dir / f"distill_{ds}_daily.md").exists():
-            found.append((ds, len(n)))
+        sources = read_original_sources(report_dir, ds)
+        if sources and not summary_is_current(report_dir / f"distill_{ds}_daily.md", sources):
+            found.append((ds, len(sources)))
     return found
 
 
 def cmd_daily_digest(args) -> None:
-    """日期综述：指定日期（默认今天）的所有报告→一篇综述→Obsidian→（可选）清理原文。"""
+    """同日 root + archive 全量原文 → 有界综述；归档不删除、不漏旧输入。"""
     import datetime
 
-    from sprite.mind import archive_reports
     from sprite.obsidian_sync import sync_to_obsidian
 
     cfg = load_config()
-    llm_cfg = cfg["llm"]
-    deep = LLM(llm_cfg["base_url"], llm_cfg["api_key"], llm_cfg["model"],
-               llm_cfg["temperature"], llm_cfg.get("thinking", False), timeout=300)
     report_dir = ROOT / cfg["watch"]["report_dir"]
-
     if args.date:
         try:
             day = datetime.date.fromisoformat(args.date)
@@ -607,52 +596,50 @@ def cmd_daily_digest(args) -> None:
     else:
         date_str = str(datetime.date.today())
 
-    reports = [f for f in sorted(report_dir.glob(f"{date_str}_*.md"))
-               if not f.name.startswith("distill_")]
-    if not reports:
+    def load_sources():
+        return read_original_sources(report_dir, date_str)
+
+    sources = load_sources()
+    if not sources:
         msg = f"{date_str} 没有报告，无需综述。"
         missed = _undigested_dates(report_dir, skip=(date_str,))
         if missed:
             msg += "\n但发现漏综述的日期：\n" + "\n".join(
-                f"  · {d}（{n}份）→ python main.py daily-digest --date {d} --prune"
+                f"  {d}（{n}份）→ python main.py daily-digest --date {d} --prune"
                 for d, n in missed)
         sys.exit(msg)
 
-    print(f"{date_str} 共 {len(reports)} 份报告，合成综述中…")
-    corpus = "\n\n=====\n\n".join(
-        f"【{f.name}】\n{f.read_text(encoding='utf-8')[:3000]}" for f in reports
+    llm_cfg = cfg["llm"]
+    deep = LLM(llm_cfg["base_url"], llm_cfg["api_key"], llm_cfg["model"],
+               llm_cfg["temperature"], llm_cfg.get("thinking", False), timeout=300)
+    print(f"{date_str} 共 {len(sources)} 份完整原文（含归档），校验并合成综述…")
+    instructions = (
+        f"把{date_str}的全部 AI 学习笔记合成一篇当日综述（markdown）。"
+        f"结构：# {date_str} 综述\n## 当日核心收获（3-5条要点）\n"
+        "## 主题深入（每个主题整合多来源，标注来源文件名）\n"
+        "## 新概念速查表\n## 值得深入的方向\n保留关键数字、结论、限制和来源间冲突。"
     )
-    digest = deep.chat(
-        [{"role": "user", "content":
-          f"把{date_str}这{len(reports)}份AI学习笔记合成一篇当日综述（markdown）。"
-          f"结构：# {date_str} 综述\n## 当日核心收获（3-5条要点）\n"
-          f"## 主题深入（每个主题整合多来源，标注来源文件名）\n"
-          f"## 新概念速查表\n## 值得深入的方向\n\n笔记：\n{corpus}"}],
-        max_tokens=4000,
-    )
-
     out = report_dir / f"distill_{date_str}_daily.md"
-    if out.exists():
-        print(f"⚠️ {out.name} 已存在，将覆盖重建（会包含该日全部报告）。")
-    out.write_text(digest + "\n", encoding="utf-8")
-    print(f"✅ 综述已存：{out}")
-
+    generated, sources = generate_summary(report_dir, out, load_sources, deep,
+                                          instructions, max_tokens=4000)
+    print(f"综述{'已保存' if generated else '输入未变，跳过模型调用'}：{out}")
     obs = sync_to_obsidian(out, tags=["daily-digest"], source=date_str, doc_type="digest")
     if obs:
-        print(f"✅ Obsidian：{obs}")
+        print(f"Obsidian：{obs}")
 
     if args.prune:
-        moved = archive_reports(report_dir, [f.name for f in reports])
-        print(f"✅ 已归档 {len(moved)} 份原始报告 → archive/")
+        sources = relocate_sources(report_dir, sources)
+        active = [s.path for s in sources if Path(s.path).parts[0] != "archive"]
+        moved = archive_reports(report_dir, active)
+        refresh_summary_sources(report_dir, out)
+        print(f"已归档 {len(moved)} 份原始报告；原文保留且仍可检索。")
     else:
-        print("（加 --prune 可同时归档原始报告）")
-
+        print("（加 --prune 可同时归档原始报告，原文始终保留）")
     missed = _undigested_dates(report_dir, skip=(date_str,))
     if missed:
-        print("\n📌 还有漏综述的日期（忘了点的话可补）：")
+        print("\n还有漏综述或来源已更新的日期：")
         for d, n in missed:
-            print(f"  · {d}（{n}份）→ python main.py daily-digest --date {d} --prune")
-
+            print(f"  {d}（{n}份）→ python main.py daily-digest --date {d} --prune")
     print(f"\n今日 token：{usage_summary()}")
 
 
@@ -691,7 +678,7 @@ def main() -> None:
     p_dis = sub.add_parser("distill", help="蒸馏：把某主题的多份笔记浓缩成一篇综述")
     p_dis.add_argument("topic", help="主题，如 'Triton'、'vLLM'")
     p_dis.add_argument("--prune", action="store_true",
-                       help="综述生成后把被吸收的原始笔记移入 archive/（索引瘦身，原文保留）")
+                       help="综述生成后把原始笔记移入 archive/（原文保留且仍可检索）")
     p_dis.add_argument("--max-files", type=int, default=10, help="最多纳入多少份笔记（默认10）")
     p_dis.set_defaults(func=cmd_distill)
 
@@ -755,18 +742,41 @@ def main() -> None:
     p_video.set_defaults(func=cmd_video)
 
     args = parser.parse_args()
-    # 会发布内容或改写状态的命令加进程锁；QQ 用独立锁，绝不阻塞 B 站侧的 watch/social
-    # 只读/分析类命令（抓取、解析、综述、问答、保洁）不抢锁，可随时与 watch 并行
-    READONLY = ("status", "ask", "usage", "login", "paper", "daily-digest",
-                "distill", "ingest", "gossip", "housekeep", "search", "agent", "card")
-    if args.cmd == "qq":
-        acquire_lock("qq")
+    # 知识库写任务共用锁；只在 dispatch 上锁，ingest → paper 不嵌套抢锁。
+    # QQ 保留独立锁，不阻塞 B 站侧的 watch/social。
+    KNOWLEDGE_WRITERS = ("paper", "ingest", "daily-digest", "distill")
+    READONLY = ("status", "ask", "usage", "login", "gossip", "housekeep",
+                "search", "agent", "card")
+    platform = command_platform(args.cmd, getattr(args, "post", False))
+    if platform:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        acquire_lock("qq" if platform == "qq" else "sprite")
+        if args.cmd == "watch":
+            acquire_lock("knowledge")
+        report_state(platform, "starting" if platform == "qq" else "running",
+                     "正在连接 NapCat。" if platform == "qq" else "B站任务正在执行。")
+    elif args.cmd in KNOWLEDGE_WRITERS:
+        acquire_lock("knowledge")
     elif args.cmd not in READONLY:
         acquire_lock()
-    if inspect.iscoroutinefunction(args.func):
-        asyncio.run(args.func(args))
+    try:
+        if inspect.iscoroutinefunction(args.func):
+            asyncio.run(args.func(args))
+        else:
+            args.func(args)
+    except KeyboardInterrupt:
+        if platform:
+            finish_platform(platform, "stopped", "平台进程已停止。")
+        raise SystemExit(130) from None
+    except BaseException as error:
+        if platform:
+            success = isinstance(error, SystemExit) and error.code in (None, 0)
+            finish_platform(platform, "stopped" if success else "failed",
+                            "任务已结束。" if success else f"运行失败（{type(error).__name__}），请检查账号登录和配置。")
+        raise
     else:
-        args.func(args)
+        if platform:
+            finish_platform(platform, "stopped", "本轮任务已完成。")
 
 
 if __name__ == "__main__":
