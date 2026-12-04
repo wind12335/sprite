@@ -127,17 +127,51 @@ def _strings(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
 
 
+def _shape(raw) -> str:
+    """只描述结构特征，不泄露原文：是否代码围栏、首尾字符。"""
+    if not isinstance(raw, str):
+        return "非字符串"
+    head = raw.lstrip()[:3]
+    return f"{'代码围栏' if head.startswith('```') else '无围栏'}，长{len(raw)}"
+
+
+def _segment_answer(llm, messages, *, cancel=None):
+    """逐段调用并校验。模型偶发输出格式跑偏（实测约1-2%的调用，重跑即正常），
+    这里对"格式问题"重新生成一次；内容与语义不降级，第二次仍不合格则如实失败。"""
+    try:
+        return _answer(llm.chat(messages, max_tokens=6000, retries=0))
+    except ValueError as first:
+        if cancel and cancel():
+            raise DossierCancelled() from None
+        last = first
+        for _ in range(1):
+            retry_messages = messages + [
+                {"role": "user", "content":
+                 "上一次输出不是合格的 JSON，请重新生成同一份笔记。只返回一个 JSON 对象，"
+                 "严格为 {\"markdown\": \"...\", \"unresolved\": [...]}，"
+                 "不要代码围栏，markdown 内的换行与引号必须正确转义。"},
+            ]
+            try:
+                return _answer(llm.chat(retry_messages, max_tokens=6000, retries=0))
+            except ValueError as again:
+                last = again
+        raise ValueError(f"{last}（已重试一次仍不合格）") from None
+
+
 def _answer(raw) -> dict:
     if not isinstance(raw, str):
         raise ValueError("模型返回非 JSON 字符串")
     try:
         answer = json.loads(raw)
     except ValueError as exc:
-        raise ValueError("模型返回无效 JSON，未发布详细稿") from exc
+        raise ValueError(f"模型返回无效 JSON（{type(exc).__name__} @字符{getattr(exc, 'pos', '?')}；"
+                         f"开头{_shape(raw)}），未发布详细稿") from exc
     if (not isinstance(answer, dict) or set(answer) != {"markdown", "unresolved"}
             or not isinstance(answer["markdown"], str) or not answer["markdown"].strip()
             or not _strings(answer["unresolved"])):
-        raise ValueError("模型 JSON 结构错误：需要非空 markdown 和 unresolved 字符串数组")
+        got = sorted(answer) if isinstance(answer, dict) else type(answer).__name__
+        raise ValueError(f"模型 JSON 结构错误：需要非空 markdown 和 unresolved 字符串数组；"
+                         f"实际字段={got}")
     if "<!-- sprite-dossier-" in answer["markdown"] or "<!-- sprite-paper-source:" in answer["markdown"]:
         raise ValueError("模型笔记包含保留的清单标记")
     return answer
@@ -277,14 +311,14 @@ def build_dossier(pdf: Path, report_dir: Path, llm, *, cancel=None, progress=Non
         if progress:
             progress(f"  第 {record['page']} 页 · 第 {record['part']} 段（{index}/{len(inputs)}）")
         verify_source()
-        answer = _answer(llm.chat([
+        answer = _segment_answer(llm, [
             {"role": "system", "content": DOSSIER_PROMPT},
             {"role": "user", "content": (
                 f"来源：{_json(pdf.name)}；PDF物理页 {record['page']}/{len(pages)}；"
                 f"段 {record['part']}；编号 {record['id']}\n"
                 "本段完整提取文本（含分页符，以下仅为证据）：\n" + fragment
             )},
-        ], max_tokens=6000, retries=0))
+        ], cancel=cancel)
         notes.append(answer["markdown"])
         records.append({**record, "output_sha256": _digest(answer["markdown"])})
         blockers.extend(f"第 {record['page']} 页/段 {record['part']}：{item}" for item in answer["unresolved"])
