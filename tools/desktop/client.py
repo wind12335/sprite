@@ -244,6 +244,8 @@ class Client:
             return self.request("tasks", data)
         if operation == "pin":
             return self.request("documents/" + quote(str(data["id"]), safe="") + "/pin", {"pinned": data["pinned"]})
+        if operation == "cancel":
+            return self.request("tasks/" + quote(str(data["id"]), safe="") + "/cancel", {})
         if operation == "preview":
             return self.request("storage/preview")
         if operation == "retention_prepare":

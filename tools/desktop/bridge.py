@@ -289,6 +289,13 @@ class Bridge(QObject):
                 return
         self._submit("task", payload)
 
+    @Slot(str)
+    def cancelTask(self, task_id):
+        """请求取消后台任务。协作式：在安全点生效，已完成的部分保留。"""
+        if not self.state["connected"]:
+            return
+        self._submit("cancel", {"id": str(task_id)})
+
     @Slot(str, bool)
     def pinDocument(self, document_id, pinned):
         self._submit("pin", {"id": document_id, "pinned": pinned})
@@ -393,6 +400,17 @@ class Bridge(QObject):
                 self._tracking.pop(task_id, None)
             if old != message:
                 self.messagesChanged.emit()
+        if task_id in self._storage_tasks and status == "running" and task.get("progress"):
+            # 整理任务可能持续数小时：把后端的真实进度（第N篇/第N段）带到界面上
+            self._state["notice"] = str(task["progress"])
+            self.stateChanged.emit()
+        if task_id in self._storage_tasks and status == "failed" and "用户取消" in (task.get("error") or ""):
+            self._storage_tasks.pop(task_id, None)
+            self._invalidate_storage()
+            self._state["notice"] = "整理已取消；已生成的详细稿保留，未处理的资料未改动。"
+            self.stateChanged.emit()
+            self.previewStorage()
+            return
         if task_id in self._storage_tasks and status in ("succeeded", "failed"):
             self._storage_tasks.pop(task_id)
             self._invalidate_storage()

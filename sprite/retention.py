@@ -17,6 +17,10 @@ class RetentionError(RuntimeError):
     pass
 
 
+class RetentionCancelled(Exception):
+    """用户取消了整理。已生成的详细稿保留；未进入清理阶段，没有任何文件被删除。"""
+
+
 @contextmanager
 def maintenance_lock(root):
     path = Path(root) / "data/knowledge.lock"
@@ -163,17 +167,39 @@ class Retention:
                 "notes": [f"待整理：{len(pdfs)}篇已归档PDF、{len(notes)}份归档笔记。先生成详细知识稿及综述，不直接删除。",
                           "旧日报或短摘要不能作为PDF删除依据。"], "warnings": []}
 
-    def prepare(self, llm, topic="知识库整理"):
-        from .paper_dossier import build_dossier
+    def prepare(self, llm, topic="知识库整理", progress=None, cancel=None):
+        """progress(text) 回报进度；cancel() 返回 True 时在安全点中断（篇与篇之间）。"""
+        from .paper_dossier import DossierCancelled, build_dossier
+
+        def report(text):
+            if progress:
+                progress(text)
+
+        def checkpoint():
+            if cancel and cancel():
+                raise RetentionCancelled()
 
         with maintenance_lock(self.root):
             pdfs, notes, protected = self._scan()
             sources, candidates, outputs, warnings = [], [], {}, []
             pdf_results = []
-            for pdf in pdfs:
+            total = len(pdfs)
+            report(f"待整理 {total} 篇PDF、{len(notes)} 份归档笔记；逐篇生成详细稿（每篇约数分钟）")
+            for index, pdf in enumerate(pdfs, 1):
+                checkpoint()
+                name = Path(pdf).name
+                report(f"详细稿 {index}/{total}：{name[:48]}")
                 original = self._snapshot(pdf)
                 try:
-                    dossier = build_dossier(pdf, self.reports, llm)
+                    try:
+                        if cancel or progress:
+                            dossier = build_dossier(pdf, self.reports, llm,
+                                                    cancel=cancel, progress=progress)
+                        else:
+                            # 无人监听时走原签名：兼容只接受位置参数的旧调用方与测试桩
+                            dossier = build_dossier(pdf, self.reports, llm)
+                    except DossierCancelled:
+                        raise RetentionCancelled() from None
                     output = self._snapshot(Path(dossier["path"]))
                     manifest = self._snapshot(Path(dossier["manifest"]))
                     if dossier["pdf_sha256"] != original["sha256"] or dossier["report_sha256"] != output["sha256"]:

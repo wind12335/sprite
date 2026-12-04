@@ -27,9 +27,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from .config import ROOT, load_config
 from .mind.knowledge import Knowledge
 from .platforms import PlatformError, PlatformManager
-from .retention import Retention, RetentionError, maintenance_lock
+from .retention import Retention, RetentionCancelled, RetentionError, maintenance_lock
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
+CANCELABLE = ("chat", "import", "retention_prepare", "retention_cleanup", "digest", "ingest", "paper")
 MAX_IMPORT = 20 * 1024 * 1024
 MAX_BODY = ((MAX_IMPORT + 2) // 3) * 4 + 8192
 
@@ -80,6 +81,10 @@ class ApiError(Exception):
         self.status = status
 
 
+class TaskCancelled(Exception):
+    """用户请求取消。在安全检查点（两次LLM调用之间、子进程结束后）抛出，已完成的部分保留。"""
+
+
 class DesktopService:
     def __init__(self, root=ROOT, cfg=None, llm_factory=None, command_runner=None, platform_manager=None):
         self.root = Path(root).resolve()
@@ -99,6 +104,7 @@ class DesktopService:
         self.platforms = platform_manager or PlatformManager(self.root, config_reader)
         self.jobs = queue.Queue(maxsize=16)
         self.stopping = threading.Event()
+        self.active_processes = {}  # task_id -> Popen（子进程类任务，取消时 terminate）
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS desktop_tasks (
@@ -114,6 +120,9 @@ class DesktopService:
                 CREATE TABLE IF NOT EXISTS desktop_requests (
                     request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, task_id TEXT NOT NULL);
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(desktop_tasks)")}
+            if "cancel_requested" not in columns:
+                db.execute("ALTER TABLE desktop_tasks ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
             db.execute("UPDATE desktop_tasks SET status='failed', error=?, progress=?, updated_at=? "
                        "WHERE status IN ('queued','running')",
                        ("后端重启，任务已中断；不会自动重复执行。", "已中断", _now()))
@@ -152,7 +161,32 @@ class DesktopService:
         result.pop("payload", None)
         result.pop("dedup_key", None)
         result["result"] = json.loads(result["result"]) if result["result"] else None
+        result["cancel_requested"] = bool(row["cancel_requested"]) if "cancel_requested" in row.keys() else False
+        result["cancelable"] = result["status"] in ("queued", "running") and result["kind"] in CANCELABLE
         return result
+
+    def cancel_requested(self, task_id):
+        with self._db() as db:
+            row = db.execute("SELECT cancel_requested FROM desktop_tasks WHERE id=?", (task_id,)).fetchone()
+        return bool(row and row["cancel_requested"])
+
+    def request_cancel(self, task_id):
+        with self._db() as db:
+            row = db.execute("SELECT status,kind FROM desktop_tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                raise ApiError("任务不存在。", 404)
+            if row["status"] not in ("queued", "running"):
+                return self.task(task_id)
+            if row["kind"] not in CANCELABLE:
+                raise ApiError("该任务类型不支持取消。")
+            db.execute("UPDATE desktop_tasks SET cancel_requested=1, updated_at=? WHERE id=?", (_now(), task_id))
+            if row["status"] == "queued":
+                db.execute("UPDATE desktop_tasks SET status='failed', error=?, progress=?, updated_at=? WHERE id=?",
+                           ("已取消（尚未开始）。", "已取消", _now(), task_id))
+            child = self.active_processes.get(task_id)
+            if child and child.poll() is None:
+                child.terminate()  # 子进程类任务：先 SIGTERM 让其自行收尾
+        return self.task(task_id)
 
     def task(self, task_id):
         with self._db() as db:
@@ -197,6 +231,27 @@ class DesktopService:
             self.jobs.put_nowait(task_id)
         return self.task(task_id)
 
+    def _settle(self, task_id, progress, error):
+        """写失败终态；数据库暂不可写时短重试，绝不留下空 error 的"执行失败"。"""
+        last = None
+        for attempt in range(5):
+            try:
+                self._update_task(task_id, "failed", progress, error=error or "未知错误")
+                return
+            except Exception as e:  # noqa: BLE001
+                last = e
+                time.sleep(0.05 * (attempt + 1))
+        print(f"[desktop] 无法写入任务 {task_id[:8]} 终态：{last!r}；{progress}：{error[:200]}", flush=True)
+
+    def _progress(self, text):
+        """供长任务回报真实进度（写给当前工作线程正在跑的任务）。"""
+        if getattr(self, "current_task", None):
+            self._update_task(self.current_task, "running", str(text)[:200])
+
+    def _check_cancel(self, task_id):
+        if self.cancel_requested(task_id):
+            raise TaskCancelled()
+
     def _update_task(self, task_id, status, progress, result=None, error=""):
         with self._db() as db:
             db.execute("UPDATE desktop_tasks SET status=?,updated_at=?,progress=?,result=?,error=? WHERE id=?",
@@ -218,9 +273,13 @@ class DesktopService:
                 task_id = self.jobs.get(timeout=0.2)
             except queue.Empty:
                 continue
+            self.current_task = task_id
             try:
                 with self._db() as db:
                     task = dict(db.execute("SELECT * FROM desktop_tasks WHERE id=?", (task_id,)).fetchone())
+                if task["status"] == "failed":
+                    continue  # 排队期间已被取消；不得覆盖终态，也不得执行
+                self._check_cancel(task_id)  # 取消标记可能早于本任务出队
                 self._update_task(task_id, "running", "正在执行")
                 payload = json.loads(task["payload"])
                 if task["kind"] == "chat":
@@ -228,15 +287,22 @@ class DesktopService:
                 elif task["kind"] == "import":
                     result = self._import(payload)
                 elif task["kind"] == "retention_prepare":
-                    result = self.retention.prepare(self.llm_factory(), payload["topic"])
+                    result = self.retention.prepare(
+                        self.llm_factory(), payload["topic"], progress=self._progress,
+                        cancel=lambda: self.cancel_requested(task_id))  # 绑定当前任务ID的闭包
                 elif task["kind"] == "retention_cleanup":
                     result = self.retention.cleanup(payload["plan_id"])
                 else:
-                    result = self._command(task["kind"], payload)
+                    result = self._command(task["kind"], payload, task_id)
                 self._update_task(task_id, "succeeded", "已完成", result=result)
-            except Exception as exc:
-                self._update_task(task_id, "failed", "执行失败", error=self._safe_error(exc))
+            except (TaskCancelled, RetentionCancelled):
+                self._settle(task_id, "已取消", "任务已被用户取消；已完成的部分保留，未处理的资料保持原样。")
+            except BaseException as exc:  # 一律落为带明确原因的终态，绝不留空 error
+                self._settle(task_id, "执行失败",
+                             self._safe_error(exc) or f"{type(exc).__name__}（无详细信息）")
             finally:
+                self.active_processes.pop(task_id, None)
+                self.current_task = None
                 self.jobs.task_done()
 
     def _chat(self, payload):
@@ -273,23 +339,41 @@ class DesktopService:
                        "ORDER BY MAX(id) DESC LIMIT 64)")
         return {"answer": answer, "sources": sources}
 
-    def _run_command(self, argv):
+    def _run_command(self, argv, task_id=None):
         with tempfile.TemporaryFile(mode="w+b") as output:
             try:
                 process = subprocess.Popen(argv, cwd=self.root, stdin=subprocess.DEVNULL,
                                            stdout=output, stderr=subprocess.STDOUT)
             except OSError as exc:
                 raise RuntimeError("无法启动知识任务。") from exc
+            if task_id:
+                self.active_processes[task_id] = process
             try:
-                code = process.wait(timeout=1800)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                raise RuntimeError("任务超过30分钟，已停止本次子进程；可检查已生成的笔记后重试。")
+                deadline = time.monotonic() + 1800
+                while True:
+                    try:
+                        code = process.wait(timeout=1.0)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if task_id and self.cancel_requested(task_id):
+                            process.terminate()
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                            raise TaskCancelled()
+                        if time.monotonic() > deadline:
+                            process.terminate()
+                            try:
+                                process.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.wait()
+                            raise RuntimeError("任务超过30分钟，已停止本次子进程；可检查已生成的笔记后重试。")
+            finally:
+                if task_id:
+                    self.active_processes.pop(task_id, None)
             output.seek(0, os.SEEK_END)
             size = output.tell()
             output.seek(max(0, size - 6000))
@@ -297,8 +381,7 @@ class DesktopService:
         if code:
             raise RuntimeError(f"知识任务退出码 {code}：\n{self._safe_error(text)}")
         return {"output": self._safe_error(text)}
-
-    def _command(self, kind, payload):
+    def _command(self, kind, payload, task_id=None):
         allowed = {"digest": "daily-digest", "ingest": "ingest", "paper": "paper"}
         argv = [sys.executable, "-u", str(self.root / "main.py"), allowed[kind]]
         if kind == "digest" and payload.get("date"):
@@ -307,7 +390,9 @@ class DesktopService:
             argv.append("--absorb")
         if kind == "paper" and payload.get("import_path"):
             argv.append(payload["import_path"])
-        result = self.command_runner(argv)
+        # 注入的运行器保持单参调用契约（外部调用方/测试桩依赖）；仅默认运行器接 task_id 做取消
+        result = (self._run_command(argv, task_id) if self.command_runner.__func__ is DesktopService._run_command
+                  else self.command_runner(argv))
         with self.kb_lock:
             self.kb.maybe_refresh()
         return result
@@ -425,6 +510,9 @@ class DesktopService:
             if not isinstance(plan_id, str) or not re.fullmatch(r"[a-f0-9]{32}", plan_id):
                 raise ApiError("整理计划编号无效。")
             return {"task": self.submit("retention_cleanup", {"plan_id": plan_id}, dedup_key=f"retention_cleanup:{plan_id}")}
+        cancel = re.fullmatch(r"/v1/tasks/([a-f0-9]{32})/cancel", path)
+        if method == "POST" and cancel:
+            return {"task": self.request_cancel(cancel.group(1))}
         if method == "GET" and path == "/v1/tasks":
             return {"tasks": self.tasks()}
         if method == "GET" and re.fullmatch(r"/v1/tasks/[a-f0-9]{32}", path):

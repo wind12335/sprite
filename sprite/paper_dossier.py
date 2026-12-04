@@ -238,11 +238,17 @@ def _publish(path, text, manifest, verify_source):
             temporary.unlink(missing_ok=True)
 
 
-def build_dossier(pdf: Path, report_dir: Path, llm) -> dict:
+class DossierCancelled(Exception):
+    """生成期间收到取消：本篇不发布，已有详细稿不受影响。"""
+
+
+def build_dossier(pdf: Path, report_dir: Path, llm, *, cancel=None, progress=None) -> dict:
     """Build/reuse a full dossier; blockers prohibit cleanup, never remove the PDF.
 
     Returns absolute path/manifest, PDF/report SHA256, blockers, warnings, reused.
     Invalid cached pairs and changed inputs fail closed rather than overwriting.
+    cancel() -> True 时在两次模型调用之间中断（抛 DossierCancelled，不发布半成品）；
+    progress(text) 回报"第N页/共M段"级进度。
     """
     pdf, report_dir = Path(pdf).resolve(), Path(report_dir).resolve()
     digest = sha256_file(pdf)
@@ -265,7 +271,11 @@ def build_dossier(pdf: Path, report_dir: Path, llm) -> dict:
     verify_source()
     inputs = _segments(pages)
     notes, records = [], []
-    for record, fragment in inputs:
+    for index, (record, fragment) in enumerate(inputs, 1):
+        if cancel and cancel():
+            raise DossierCancelled()
+        if progress:
+            progress(f"  第 {record['page']} 页 · 第 {record['part']} 段（{index}/{len(inputs)}）")
         verify_source()
         answer = _answer(llm.chat([
             {"role": "system", "content": DOSSIER_PROMPT},

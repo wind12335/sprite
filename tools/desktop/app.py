@@ -191,7 +191,8 @@ class Desktop:
                              "platformStatus_qq", "platformStatus_bilibili", "bilibiliDryRun", "napCatButton",
                              "platformConfirmDialog", "storageTopicInput", "storagePrepareButton", "storagePlanLabel",
                              "storageBytesLabel", "storageOutputsText", "storageReviewedCheck", "storageCleanupButton",
-                             "storagePrepareDialog", "storagePrepareConfirmButton", "storageCleanupDialog", "storageCleanupConfirmButton"):
+                             "storagePrepareDialog", "storagePrepareConfirmButton", "storageCleanupDialog", "storageCleanupConfirmButton",
+                             "taskCancelDialog", "taskCancelText"):
                     assert self.main_window.findChild(QObject, name) is not None, name
                 assert self.main_window.findChild(QObject, "pageStack").property("count") == 5, "page count"
                 assert self.main_window.findChild(QObject, "bilibiliDryRun").property("checked"), "dry run default"

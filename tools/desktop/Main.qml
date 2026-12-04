@@ -60,6 +60,12 @@ ApplicationWindow {
         storageCleanupConfirm.reclaimableBytes = bridge.storage.reclaimable_bytes
         storageCleanupConfirm.open()
     }
+    property string cancelTarget: ""
+    function confirmCancelTask(taskId) {
+        window.cancelTarget = taskId
+        cancelDialog.open()
+    }
+
     function sendMessage() {
         if (connected && !bridge.state.submitting && chatInput.text.trim().length > 0 && chatInput.text.length <= 12000) {
             bridge.sendChat(chatInput.text); chatInput.clear()
@@ -373,6 +379,13 @@ ApplicationWindow {
                                     }
                                     Hint { Layout.fillWidth: true; text: String(taskCard.modelData.id || "") + " · " + (taskCard.modelData.updated_at || taskCard.modelData.created_at || "") }
                                     Body { Layout.fillWidth: true; visible: text.length > 0; text: taskCard.modelData.error || taskCard.modelData.progress || ""; color: taskCard.modelData.error ? "#edb3bd" : "#d6dbea" }
+                                    ToolButton {
+                                        objectName: "taskCancel_" + taskCard.index
+                                        visible: !!taskCard.modelData.cancelable && !taskCard.modelData.cancel_requested
+                                        text: "取消任务"; enabled: connected
+                                        onClicked: window.confirmCancelTask(taskCard.modelData.id)
+                                    }
+                                    Hint { Layout.fillWidth: true; visible: !!taskCard.modelData.cancel_requested && taskCard.modelData.status === "running"; text: "已请求取消：正在等待当前步骤结束（通常一两分钟内）…" }
                                     ToolButton { objectName: "taskResult_" + taskCard.index; visible: !!taskCard.modelData.result; text: taskCard.expanded ? "收起结果" : "查看结果"; onClicked: taskCard.expanded = !taskCard.expanded }
                                     TextArea { Layout.fillWidth: true; visible: taskCard.expanded; text: JSON.stringify(taskCard.modelData.result || {}, null, 2); readOnly: true; selectByMouse: true; textFormat: TextEdit.PlainText; wrapMode: TextEdit.Wrap; background: null; color: window.muted }
                                 }
@@ -492,6 +505,19 @@ ApplicationWindow {
                 }
             }
         }
+    }
+    Dialog {
+        id: cancelDialog; objectName: "taskCancelDialog"
+        anchors.centerIn: parent; width: Math.min(window.width - 40, 430)
+        modal: true; title: "取消这个任务？"
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        ColumnLayout {
+            spacing: 10
+            Label { objectName: "taskCancelText"; Layout.fillWidth: true; wrapMode: Text.Wrap
+                    text: "取消在当前步骤结束后生效，通常很快。已经生成的详细稿和笔记会保留，不会删除任何文件；未处理的部分以后可以重新运行。" }
+        }
+        onAccepted: { bridge.cancelTask(window.cancelTarget); window.cancelTarget = "" }
+        onRejected: window.cancelTarget = ""
     }
     Dialog {
         id: taskConfirm; objectName: "taskConfirmDialog"
