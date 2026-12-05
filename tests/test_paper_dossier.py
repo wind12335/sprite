@@ -139,18 +139,34 @@ class DossierTests(unittest.TestCase):
         self.assertNotIn("不设整篇字数上限", evidence_prompt)      # 旧的无上限要求必须消失
         summary_prompt = self.summary_calls[0][0][0]["content"]
         for text in ("一句话贡献", "核心创新思路", "方法概览", "实验结论", "局限",
-                     "2000", "不得补造", "存疑"):
+                     str(dossier.SUMMARY_ASK_MAX_CHARS), "按字符数计", "不得补造", "存疑"):
             self.assertIn(text, summary_prompt)
+        self.assertNotIn("# 论文总结", summary_prompt)            # 文档自己有一级标题，不让模型再写一个
         self.assertEqual(dossier.SUMMARY_MAX_CHARS, 2000)
 
-    def test_second_segment_failure_and_length_error_publish_nothing_and_do_not_retry(self):
+    def test_transport_error_publishes_nothing_and_does_not_retry(self):
+        """网络/限流错误不是模型输出问题：原样抛出，不重试，不发布。"""
         self.text = "a" * 11000
-        failure = RuntimeError("GLM 回复被截断（length）")
+        failure = RuntimeError("GLM 请求失败（重试 0 次后）: HTTP 503")
         self.llm.chat.side_effect = [json.dumps({"markdown": "first", "unresolved": []}), failure]
         with self.assertRaises(RuntimeError) as caught:
             self.build()
         self.assertIs(caught.exception, failure)
         self.assertEqual(self.llm.chat.call_count, 2)
+        self.assertTrue(all(call.kwargs["retries"] == 0 for call in self.llm.chat.call_args_list))
+        self.assert_unpublished()
+
+    def test_truncated_twice_publishes_nothing_after_one_retry(self):
+        """回复写满 max_tokens = 远超长度上限：重写一次，仍被截断则如实失败，不发布半截笔记。"""
+        from sprite.llm import ReplyTruncated
+        self.text = "a" * 11000
+        truncated = ReplyTruncated("GLM 回复被截断（length）")
+        self.llm.chat.side_effect = [json.dumps({"markdown": "first", "unresolved": []}), truncated, truncated]
+        with self.assertRaises(ValueError) as caught:
+            self.build()
+        self.assertIn("截断", str(caught.exception))
+        self.assertIn("已重试一次", str(caught.exception))
+        self.assertEqual(self.llm.chat.call_count, 3)
         self.assertTrue(all(call.kwargs["retries"] == 0 for call in self.llm.chat.call_args_list))
         self.assert_unpublished()
 

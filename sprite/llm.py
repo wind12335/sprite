@@ -5,6 +5,10 @@ import time
 import requests
 
 
+class ReplyTruncated(RuntimeError):
+    """回复达到 max_tokens 被截断：内容不完整，不能使用。有字数上限的任务可把它当作"写得太长"处理。"""
+
+
 class LLM:
     def __init__(
         self,
@@ -62,7 +66,7 @@ class LLM:
                         choice = choices[0]
                         finish = choice.get("finish_reason")
                         if finish == "length":
-                            raise RuntimeError("GLM 回复被截断（length）")
+                            raise ReplyTruncated("GLM 回复被截断（length）")
                         if finish != "stop":
                             raise RuntimeError("GLM 回复未正常完成")
                         message = choice.get("message")

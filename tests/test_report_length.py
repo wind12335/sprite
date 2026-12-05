@@ -5,7 +5,9 @@
 import unittest
 
 from sprite.flow import watch
-from sprite.flow.watch import REPORT_MAX_CHARS, REPORT_MAX_TOKENS, DEEP_PROMPT
+from sprite.flow.watch import (REPORT_ASK_MAX_CHARS, REPORT_MAX_CHARS, REPORT_MAX_TOKENS,
+                               REPORT_TARGET_CHARS, DEEP_PROMPT)
+from sprite.llm import ReplyTruncated
 
 
 def _count(text):
@@ -13,7 +15,7 @@ def _count(text):
 
 
 class _Replier:
-    """按序返回预设回复的深析模型。"""
+    """按序返回预设回复的深析模型；预设项是异常时直接抛出。"""
 
     def __init__(self, *replies):
         self.replies, self.calls = list(replies), 0
@@ -21,7 +23,10 @@ class _Replier:
     def chat(self, messages, max_tokens=400, retries=2):
         self.calls += 1
         self.calls_args = getattr(self, "calls_args", []) + [(messages, max_tokens)]
-        return self.replies[min(self.calls - 1, len(self.replies) - 1)]
+        item = self.replies[min(self.calls - 1, len(self.replies) - 1)]
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 def _watcher_with(llm):
@@ -38,10 +43,16 @@ class ReportLengthTests(unittest.TestCase):
     def test_limit_is_the_product_decision(self):
         self.assertEqual(REPORT_MAX_CHARS, 2000)
         self.assertLessEqual(REPORT_MAX_TOKENS, 4000)      # 不再给"写几千字"的 token 空间
+        # 提示词目标/上限写低一些（真实模型校准），但强制上限始终是 2000
+        self.assertLess(REPORT_TARGET_CHARS, REPORT_ASK_MAX_CHARS)
+        self.assertLess(REPORT_ASK_MAX_CHARS, REPORT_MAX_CHARS)
 
     def test_prompt_states_the_hard_limit(self):
-        self.assertIn("1200～2000", DEEP_PROMPT)
-        self.assertIn("超出上限即为不合格", DEEP_PROMPT)
+        # 数值来自真实模型校准：要求"1200～2000"时输出贴着 2000；讲清计数口径并写低目标后落在 1220～1612
+        self.assertIn(f"不得超过 {REPORT_ASK_MAX_CHARS}", DEEP_PROMPT)
+        self.assertIn(f"以 {REPORT_TARGET_CHARS} 个字符左右为目标", DEEP_PROMPT)
+        self.assertIn("按字符数计", DEEP_PROMPT)
+        self.assertIn("超过 1800 即为不合格", DEEP_PROMPT)
         self.assertIn("不要逐段复述字幕", DEEP_PROMPT)
         # 结构仍保留：核心创新原理 + 关键要点 + 值得看片段
         for section in ("核心原理", "关键要点", "值得看的片段", "一句话结论"):
@@ -79,6 +90,23 @@ class ReportLengthTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _watcher_with(llm)._deep_report(ITEM, "字幕")
         self.assertEqual(llm.calls, 2)
+
+    def test_truncated_report_is_regenerated_then_accepted(self):
+        """写满 token 上限只可能是远超 2000 字：按超长重写一次，而不是让这条视频直接失败。"""
+        good = "# 《T》解析\n" + "内容" * 400
+        llm = _Replier(ReplyTruncated("GLM 回复被截断（length）"), good)
+        out = _watcher_with(llm)._deep_report(ITEM, "字幕")
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(out, good)
+        self.assertIn("截断", llm.calls_args[1][0][-1]["content"])      # 重写时告知原因
+
+    def test_truncated_twice_fails_instead_of_publishing_a_cut_report(self):
+        llm = _Replier(ReplyTruncated("GLM 回复被截断（length）"))
+        with self.assertRaises(RuntimeError) as ctx:
+            _watcher_with(llm)._deep_report(ITEM, "字幕")
+        self.assertEqual(llm.calls, 2)                              # 恰好重写一次
+        self.assertIn("截断", str(ctx.exception))
+        self.assertIn("已重试一次", str(ctx.exception))
 
     def test_original_prompt_is_sent_unchanged_on_first_try(self):
         good = "# 报告\n" + "内容" * 400

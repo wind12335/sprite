@@ -12,7 +12,7 @@ from ..mind.brain import Memory
 from ..config import ROOT
 from ..bili.discover import fetch_subtitle_text, latest_from_up, pubdate_str, search_new_videos
 from ..mind.knowledge import CommentHistory, Knowledge
-from ..llm import LLM
+from ..llm import LLM, ReplyTruncated
 from ..logutil import usage_summary
 from .social import DynamicHistory, SocialReplier, extract_rpid
 
@@ -57,8 +57,12 @@ COMPRESS_PROMPT = """把这段视频字幕压缩成结构化要点笔记，供�
 字幕：
 {subtitle}"""
 
-REPORT_MAX_CHARS = 2000     # 视频解析报告长度上限（非空白字符）
-REPORT_MAX_TOKENS = 3200    # 2000 汉字 ≈ 3000 token，留少量余量
+REPORT_MAX_CHARS = 2000      # 视频解析报告的强制上限（非空白字符）
+REPORT_MAX_TOKENS = 3200     # 2000 汉字 ≈ 3000 token，留少量余量
+# 提示词里的目标/上限写低一些：现行"1200～2000 个字符"的实测输出是 1500～1820（贴着上限），
+# 改成"按字符数计、目标 1400、不得超过 1800"后实测 1220～1612。
+REPORT_TARGET_CHARS = 1400
+REPORT_ASK_MAX_CHARS = 1800
 
 DEEP_PROMPT = """你是资深 AI 基础设施工程师。基于下面这个视频的字幕，写一篇完整的中文解析报告，用 markdown 输出。
 
@@ -73,8 +77,10 @@ DEEP_PROMPT = """你是资深 AI 基础设施工程师。基于下面这个视�
 ## 适合谁看
 
 要求：忠实于视频内容，不要编造字幕里没有的信息；技术名词首次出现给出一句解释。
-【长度硬约束】全文 1200～2000 个字符。这是给人快速掌握核心创新思路与实验结论的总结，
-不要逐段复述字幕、不要堆砌代码块；超出上限即为不合格，必须精简。
+【长度硬约束，按字符数计】全文以 1400 个字符左右为目标，无论如何不得超过 1800 个字符。
+计数规则：汉字、英文字母、数字、标点、表格竖线与公式符号都各算 1 个字符，空格与换行不计——
+英文术语、数字和表格很占字符，写得越多，能讲的句子就越少。宁可少写，超过 1800 即为不合格。
+这是给人快速掌握核心创新思路与实验结论的总结，不要逐段复述字幕、不要堆砌代码块。
 相关旧解析笔记（你之前整理过的同类内容；有联系就对比关联，重点讲这个视频新增/不同/更深入的地方，不要复述旧内容）：
 {related}
 UP主：{author}，发布于 {pubdate}，视频时长约 {duration} 分钟。
@@ -638,9 +644,15 @@ class Watcher:
             subtitle=deep_input, related=self._related_notes(item))}]
         last = ""
         for attempt in range(2):
-            out = self.deep.chat(ask if attempt == 0 else ask + [{"role": "user", "content":
-                              f"上一次报告{last}。请重写，全文严格控制在 1200～2000 个字符以内。"}],
-                                 max_tokens=REPORT_MAX_TOKENS)
+            try:
+                out = self.deep.chat(ask if attempt == 0 else ask + [{"role": "user", "content":
+                                  f"上一次报告{last}。请重写：全文以 {REPORT_TARGET_CHARS} 个字符左右为目标，"
+                                  f"无论如何不得超过 {REPORT_ASK_MAX_CHARS} 个字符。"}],
+                                     max_tokens=REPORT_MAX_TOKENS)
+            except ReplyTruncated:
+                out = ""                    # 写满 token 上限说明远超 2000 字符：按超长处理，重写一次
+                last = "过长，输出被截断"
+                continue
             out = (out or "").strip()
             n = _count(out)
             if out and n <= REPORT_MAX_CHARS:

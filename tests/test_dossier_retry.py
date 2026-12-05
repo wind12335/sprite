@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sprite import paper_dossier as PD
+from sprite.llm import ReplyTruncated
 from sprite.paper_dossier import DossierCancelled, _answer, _segment_answer, build_dossier
 
 GOOD = json.dumps({"markdown": "## 笔记\n完整内容", "unresolved": []}, ensure_ascii=False)
@@ -68,16 +69,43 @@ class SegmentRetryTests(unittest.TestCase):
         self.assertEqual(llm.calls, 1)                      # 取消后不再发起重试
 
     def test_transport_errors_are_not_retried_as_format(self):
-        """截断/网络错误不是格式问题：不得被当成坏JSON而悄悄重新生成。"""
+        """网络/限流错误不是格式问题：不得被当成坏JSON而悄悄重新生成。"""
         class Boom:
             calls = 0
             def chat(self, messages, max_tokens=400, retries=2):
                 self.calls += 1
-                raise RuntimeError("GLM 回复被截断（length）")
+                raise RuntimeError("GLM 请求失败（重试 0 次后）: HTTP 503")
         boom = Boom()
         with self.assertRaises(RuntimeError):
             _segment_answer(boom, [{"role": "user", "content": "x"}])
         self.assertEqual(boom.calls, 1)
+
+    def test_truncated_reply_counts_as_too_long_and_is_regenerated_once(self):
+        """写满 max_tokens 只可能是远超长度：当作"写得太长"带着原因重来一次，而不是让整篇失败。"""
+        class Truncated:
+            def __init__(self, *replies):
+                self.replies, self.calls, self.seen = list(replies), 0, []
+            def chat(self, messages, max_tokens=400, retries=2):
+                self.calls += 1
+                self.seen.append(messages)
+                item = self.replies[min(self.calls - 1, len(self.replies) - 1)]
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+        llm = Truncated(ReplyTruncated("GLM 回复被截断（length）"), GOOD)
+        out = _segment_answer(llm, [{"role": "user", "content": "x"}])
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(out["markdown"], "## 笔记\n完整内容")
+        feedback = llm.seen[1][-1]["content"]
+        self.assertIn("截断", feedback)                       # 重试时说明原因
+        self.assertNotIn("GLM", feedback)                     # 用中性措辞转述，不把底层报错原样塞给模型
+        self.assertIn(str(PD.EVIDENCE_TARGET_CHARS), feedback)  # 让它重新瞄准提示词目标，而不是贴着上限写
+        twice = Truncated(ReplyTruncated("GLM 回复被截断（length）"))
+        with self.assertRaises(ValueError) as ctx:
+            _segment_answer(twice, [{"role": "user", "content": "x"}])
+        self.assertEqual(twice.calls, 2)
+        self.assertIn("截断", str(ctx.exception))
+        self.assertIn("已重试一次仍不合格", str(ctx.exception))
 
     def test_build_dossier_survives_one_flaky_segment(self):
         """端到端：某一段首次坏、重试好 → 整篇详细稿正常发布并通过对账校验。"""

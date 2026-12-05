@@ -1,7 +1,9 @@
-"""论文输出长度约束：单页证据笔记 ≤350 字符，全文总结 1200～2000 字符。
+"""论文输出长度约束：证据笔记目标 350、强制上限 700 字符；全文总结硬上限 2000 字符。
 
-这些上限是产品决策（"最多2000就够了，否则永远做不完"），用测试钉死，
+硬上限是产品决策（"最多2000就够了，否则永远做不完"），用测试钉死，
 并确认超限时是"重新生成"，而不是截断内容后凑数发布。
+提示词里的目标/上限与强制上限分开：数值来自真实模型校准（见 paper_dossier 常量注释），
+写得太紧会让长论文在某一步无故失败。
 """
 import json
 import tempfile
@@ -10,11 +12,12 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from sprite import paper_dossier as dossier
+from sprite.llm import ReplyTruncated
 from sprite.paper_dossier import DossierCancelled, _answer, build_dossier
 
 TEXT_LABEL = "本段完整提取文本（含分页符，以下仅为证据）：\n"
 READABLE = "Synthetic research evidence with terms, equations and numerical results. " * 3
-GOOD_SUMMARY = "# 总结\n\n" + "这是合成的全文总结内容，仅用于离线测试。" * 60   # 1204 字符
+GOOD_SUMMARY = "## 一句话贡献\n\n" + "这是合成的全文总结内容，仅用于离线测试。" * 60   # 1211 字符
 
 
 def _count(text):
@@ -100,9 +103,24 @@ import unittest.mock  # noqa: E402  (夹具基类内部使用)
 
 class LengthLimitTests(Dossier, unittest.TestCase):
     def test_defaults_are_the_product_decision(self):
-        self.assertEqual(dossier.SUMMARY_MAX_CHARS, 2000)
-        self.assertEqual(dossier.SUMMARY_MIN_CHARS, 1000)
-        self.assertEqual(dossier.EVIDENCE_MAX_CHARS, 350)
+        self.assertEqual(dossier.SUMMARY_MAX_CHARS, 2000)             # 用户给定的硬上限
+        # 提示词目标与强制上限分开：真实模型对"1200～2000 个汉字"会写出 2500～3000 字符，
+        # 必须把目标写低、并讲清计数口径，实测才落在 1100～1550
+        self.assertEqual(dossier.SUMMARY_TARGET_CHARS, 1400)
+        self.assertEqual(dossier.SUMMARY_ASK_MAX_CHARS, 1800)
+        self.assertLess(dossier.SUMMARY_ASK_MAX_CHARS, dossier.SUMMARY_MAX_CHARS)
+        self.assertIn("按字符数计", dossier.SUMMARY_PROMPT)
+        self.assertIn(str(dossier.SUMMARY_ASK_MAX_CHARS), dossier.SUMMARY_PROMPT)
+        self.assertNotIn(str(dossier.SUMMARY_MAX_CHARS), dossier.SUMMARY_PROMPT)   # 不诱导模型贴着硬上限写
+        # 下限只是防空白/敷衍的安全线，不是质量目标：用户只要求了上限
+        self.assertEqual(dossier.SUMMARY_MIN_CHARS, 300)
+        # 证据笔记同理：真实模型在密集页面上通常超出目标约 25%，上限必须留余量，
+        # 否则一篇长论文只要有一页连续两次超限就整篇失败
+        self.assertEqual(dossier.EVIDENCE_TARGET_CHARS, 350)
+        self.assertEqual(dossier.EVIDENCE_MAX_CHARS, 700)
+        self.assertLess(dossier.EVIDENCE_TARGET_CHARS, dossier.EVIDENCE_MAX_CHARS)
+        self.assertIn(str(dossier.EVIDENCE_TARGET_CHARS), dossier.DOSSIER_PROMPT)
+        self.assertIn("按字符数计", dossier.DOSSIER_PROMPT)      # 计数口径写进提示词，模型才知道英文、数字也算
 
     def test_evidence_budget_is_small_summary_budget_is_larger(self):
         self.build()
@@ -148,7 +166,7 @@ class LengthLimitTests(Dossier, unittest.TestCase):
         self.assertNotIn("内容内容内容内容内容", report)          # 超长版本没有以截断形式混入
 
     def test_persistently_oversized_summary_publishes_nothing(self):
-        self.summary = lambda n: "# 总结\n" + "内容" * 3000
+        self.summary = lambda n: "## 一句话贡献\n" + "内容" * 3000
         with self.assertRaises(ValueError) as ctx:
             self.build()
         self.assertIn("超过 2000 上限", str(ctx.exception))
@@ -156,16 +174,55 @@ class LengthLimitTests(Dossier, unittest.TestCase):
         self.assertEqual(len(self.summary_calls), 2)
 
     def test_too_short_summary_is_rejected(self):
-        self.summary = lambda n: "# 总结\n\n太短了"
+        self.summary = lambda n: "## 一句话贡献\n\n太短了"
         with self.assertRaises(ValueError) as ctx:
             self.build()
-        self.assertIn("不足 1000", str(ctx.exception))
+        self.assertIn(f"不足 {dossier.SUMMARY_MIN_CHARS}", str(ctx.exception))
         self.assertEqual(list(self.reports.iterdir()), [])
+
+    def test_short_but_real_summary_is_accepted_without_retry(self):
+        """下限只是防敷衍的安全线：短论文写不到 1400 字也照常发布，不逼模型注水、不让任务失败。"""
+        self.summary = lambda n: "## 一句话贡献\n\n" + "简短但真实的总结内容。" * 40     # 446 字符
+        result = self.build()
+        self.assertEqual(len(self.summary_calls), 1)
+        self.assertFalse(result["reused"])
+
+    def test_stray_top_level_heading_from_model_is_dropped(self):
+        """文档自己有一级标题；模型若又写了一个，去掉以免出现两个标题。"""
+        self.summary = lambda n: "# 论文总结：某论文\n\n" + GOOD_SUMMARY
+        result = self.build()
+        report = Path(result["path"]).read_text(encoding="utf-8")
+        self.assertEqual([line for line in report.splitlines() if line.startswith("# ")],
+                         [f"# 论文总结：{self.pdf.stem}"])
+        self.assertIn(GOOD_SUMMARY.strip(), report)
 
     def test_fenced_summary_is_unwrapped(self):
         self.summary = lambda n: "```markdown\n" + GOOD_SUMMARY + "\n```"
         result = self.build()
         self.assertNotIn("```", Path(result["path"]).read_text(encoding="utf-8").split("## 覆盖边界")[0])
+
+    def test_truncated_summary_is_rewritten_not_accepted(self):
+        """总结写满 token 上限 = 远超 2000 字：按超长重写一次，绝不发布半截内容。"""
+        states = iter([ReplyTruncated("GLM 回复被截断（length）"), GOOD_SUMMARY])
+        def summary(n):
+            item = next(states)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        self.summary = summary
+        result = self.build()
+        self.assertEqual(len(self.summary_calls), 2)
+        self.assertIn("截断", self.summary_calls[1][0][-1]["content"])       # 重写时告知原因
+        self.assertIn(GOOD_SUMMARY.strip(), Path(result["path"]).read_text(encoding="utf-8"))
+
+    def test_truncated_summary_twice_publishes_nothing(self):
+        self.summary = lambda n: (_ for _ in ()).throw(ReplyTruncated("GLM 回复被截断（length）"))
+        with self.assertRaises(ValueError) as ctx:
+            self.build()
+        self.assertIn("截断", str(ctx.exception))
+        self.assertIn("已重试一次", str(ctx.exception))
+        self.assertEqual(len(self.summary_calls), 2)
+        self.assertEqual(list(self.reports.iterdir()), [])
 
     def test_cancel_during_summary_stage(self):
         """总结阶段同样响应取消：重试前检查，取消后不再调用模型、不发布。"""
