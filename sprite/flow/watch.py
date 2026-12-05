@@ -57,18 +57,24 @@ COMPRESS_PROMPT = """把这段视频字幕压缩成结构化要点笔记，供�
 字幕：
 {subtitle}"""
 
+REPORT_MAX_CHARS = 2000     # 视频解析报告长度上限（非空白字符）
+REPORT_MAX_TOKENS = 3200    # 2000 汉字 ≈ 3000 token，留少量余量
+
 DEEP_PROMPT = """你是资深 AI 基础设施工程师。基于下面这个视频的字幕，写一篇完整的中文解析报告，用 markdown 输出。
 
 结构要求：
 # 《{title}》解析
 ## 一句话结论
 ## 背景与问题
-## 核心原理（逐步讲清楚讲对，涉及算法/架构/公式/伪代码就写出来；字幕没讲清的地方注明"视频未展开"）
+## 核心原理（讲清机制与关键步骤；算法/架构/公式点到为止，只保留理解所必需的；
+            字幕没讲清的地方注明"视频未展开"）
 ## 关键要点（列表，5条以内）
-## 值得看的片段（结合字幕时间戳，给出 [mm:ss] 起点 + 该段在讲什么，3~6段）
+## 值得看的片段（结合字幕时间戳，给出 [mm:ss] 起点 + 该段在讲什么，3~5段）
 ## 适合谁看
 
 要求：忠实于视频内容，不要编造字幕里没有的信息；技术名词首次出现给出一句解释。
+【长度硬约束】全文 1200～2000 个字符。这是给人快速掌握核心创新思路与实验结论的总结，
+不要逐段复述字幕、不要堆砌代码块；超出上限即为不合格，必须精简。
 相关旧解析笔记（你之前整理过的同类内容；有联系就对比关联，重点讲这个视频新增/不同/更深入的地方，不要复述旧内容）：
 {related}
 UP主：{author}，发布于 {pubdate}，视频时长约 {duration} 分钟。
@@ -418,23 +424,7 @@ class Watcher:
             except Exception as e:
                 print(f"  {tag} 画面理解跳过: {e}")
 
-        report_md = self.deep.chat(
-            [
-                {
-                    "role": "user",
-                    "content": DEEP_PROMPT.format(
-                        title=item["title"],
-                        author=item["author"],
-                        pubdate=pubdate_str(item["pubdate"]),
-                        duration=round(item["duration"] / 60),
-                        bvid=item["bvid"],
-                        subtitle=deep_input,
-                        related=self._related_notes(item),
-                    ),
-                }
-            ],
-            max_tokens=4000,
-        )
+        report_md = self._deep_report(item, deep_input)
         self._save_report(item, report_md, verdict.get("digest", ""))
         if not self.dry_run:
             self.mem.mark_seen(f"watch:{item['bvid']}")
@@ -637,6 +627,26 @@ class Watcher:
         text = "\n".join(parts)
         limit = self.cfg["dynamic_max_chars"]
         return text if len(text) <= limit else text[: limit - 1] + "…"
+
+    def _deep_report(self, item: dict, deep_input: str) -> str:
+        """视频深析：≤2000 字符。超限则带明确上限重新生成一次，仍超限如实失败（不截断凑数）。"""
+        from ..paper_dossier import _count
+
+        ask = [{"role": "user", "content": DEEP_PROMPT.format(
+            title=item["title"], author=item["author"], pubdate=pubdate_str(item["pubdate"]),
+            duration=round(item["duration"] / 60), bvid=item["bvid"],
+            subtitle=deep_input, related=self._related_notes(item))}]
+        last = ""
+        for attempt in range(2):
+            out = self.deep.chat(ask if attempt == 0 else ask + [{"role": "user", "content":
+                              f"上一次报告{last}。请重写，全文严格控制在 1200～2000 个字符以内。"}],
+                                 max_tokens=REPORT_MAX_TOKENS)
+            out = (out or "").strip()
+            n = _count(out)
+            if out and n <= REPORT_MAX_CHARS:
+                return out
+            last = f"超出长度上限（{n} > {REPORT_MAX_CHARS} 字符）"
+        raise RuntimeError(f"视频解析报告{last}，已重试一次")
 
     def _save_report(self, item: dict, report_md: str, digest: str) -> Path:
         self.report_dir.mkdir(parents=True, exist_ok=True)

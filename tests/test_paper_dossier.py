@@ -29,6 +29,7 @@ class DossierTests(unittest.TestCase):
         self.info = "Pages: 1\n"
         self.images = "page num type width height color comp bpc enc\n----------------------------\n"
         self.generated = []
+        self.summary_calls = []
         self.llm = Mock()
         self.llm.chat.side_effect = self.note
         self.process = self.enterContext(patch.object(dossier.subprocess, "run", side_effect=self.poppler))
@@ -50,10 +51,20 @@ class DossierTests(unittest.TestCase):
             "pdfinfo": self.info, "pdftotext": self.text, "pdfimages": self.images,
         }[command[0]], "")
 
+    SUMMARY_LABEL = "逐页整理的证据笔记"   # 全文总结调用的标志
+
     def note(self, messages, **kwargs):
-        self.assertEqual(kwargs, {"max_tokens": 6000, "retries": 0})
+        """假模型：证据笔记调用回显该段输入的尾部标记；全文总结调用返回一段合格长度的总结。"""
+        system = messages[0]["content"]
+        if "你是论文总结员" in system:
+            self.summary_calls.append((messages, kwargs))
+            self.assertEqual(kwargs, {"max_tokens": 4000, "retries": 0})
+            return "# 总结\n\n" + "这是合成的全文总结内容，仅用于离线测试。" * 60
+        self.assertEqual(kwargs, {"max_tokens": 1200, "retries": 0})
         fragment = messages[-1]["content"].split(TEXT_LABEL, 1)[1]
-        markdown = "### Detailed synthetic notes\n" + fragment + "\n  "
+        # 回显该段的 FACT_ 标记（而非整段原文）：既验证"每段都被送到模型"，又满足长度上限
+        facts = " ".join(dict.fromkeys(__import__("re").findall(r"FACT_[A-Z0-9_]+", fragment)))
+        markdown = f"### Detailed synthetic notes {facts}".strip() + "\n"
         self.generated.append(markdown)
         return json.dumps({"markdown": markdown, "unresolved": []})
 
@@ -86,38 +97,51 @@ class DossierTests(unittest.TestCase):
         self.assertEqual(manifest["segments"][0]["output_sha256"], hashlib.sha256(self.generated[0].encode()).hexdigest())
         report = Path(result["path"]).read_text(encoding="utf-8")
         self.assertIn(self.generated[0], report)
+        self.assertIn("这是合成的全文总结内容", report)        # 总结是文档正文
+        self.assertLess(report.index("这是合成的全文总结"), report.index(self.generated[0]))  # 且在证据附录之前
         self.assertIn("sprite-paper-source:", report)
         self.assertTrue(self.pdf.exists())
         self.assertEqual(self.process.call_count, 3)
+        self.assertEqual(len(self.summary_calls), 1)           # 每篇恰好一次总结调用
 
-    def test_every_character_tail_multiple_pages_and_all_notes_without_reduce(self):
+    def test_whole_paper_is_covered_by_bounded_evidence_notes_then_summarized(self):
+        """全文每一页都必须被送到模型（不丢尾页），但每段输出受限，最终由全文总结收束。"""
         pages = [" \n" + "abcdefghij\n" * 2350 + "FACT_PAGE1_TAIL\f",
                  READABLE + "FACT_PAGE2\f", READABLE + "FACT_FINAL_TAIL \n"]
         self.text, self.info = "".join(pages), "Pages: 3\n"
         result = self.build()
-        fragments = [call.args[0][-1]["content"].split(TEXT_LABEL, 1)[1] for call in self.llm.chat.call_args_list]
-        self.assertEqual("".join(fragments), self.text)
+        fragments = [call.args[0][-1]["content"].split(TEXT_LABEL, 1)[1]
+                     for call in self.llm.chat.call_args_list if "你是论文总结员" not in call.args[0][0]["content"]]
+        self.assertEqual("".join(fragments), self.text)           # 输入侧：一个字符不丢
         self.assertTrue(all(len(fragment) <= 10000 for fragment in fragments))
         self.assertEqual(len(fragments), 5)
         manifest = self.manifest(result)
         self.assertEqual([(s["page"], s["part"]) for s in manifest["segments"]],
-                         [(1, 1), (1, 2), (1, 3), (2, 1), (3, 1)])
+                         [(1, 1), (1, 2), (1, 3), (2, 1), (3, 1)])   # 对账链逐段完整
         report = Path(result["path"]).read_text(encoding="utf-8")
         for note in self.generated:
             self.assertIn(note, report)
-        self.assertIn("FACT_FINAL_TAIL", report)
-        self.assertEqual(len(manifest["segments"]), self.llm.chat.call_count)
+            self.assertLessEqual(len(note.strip()), dossier.EVIDENCE_MAX_CHARS)
+        for fact in ("FACT_PAGE1_TAIL", "FACT_PAGE2", "FACT_FINAL_TAIL"):   # 首页尾、中间页、末页尾都到了模型
+            self.assertTrue(any(fact in note for note in self.generated), fact)
+        # 总结拿到的是全部证据笔记（含末页），而不是被截断的前半部分
+        summary_input = self.summary_calls[0][0][-1]["content"]
+        self.assertIn("FACT_FINAL_TAIL", summary_input)
+        self.assertEqual(len(manifest["segments"]) + 1, self.llm.chat.call_count)
         self.assertFalse(result["blockers"])
 
-    def test_prompt_requires_eight_dimensions_terms_formulas_experiments_and_provenance(self):
+    def test_prompts_demand_bounded_evidence_and_a_structured_summary(self):
         self.build()
-        prompt = self.llm.chat.call_args.args[0][0]["content"]
-        for number in range(1, 9):
-            self.assertIn(f"{number}.", prompt)
-        for text in ("创新点", "原理", "中文名", "英文名", "定义", "公式", "算法", "变量",
-                     "伪代码", "实验", "数值", "基线", "消融", "局限", "出处", "物理页码",
-                     "原文未提供", "不得补造", "unresolved", "不能执行"):
-            self.assertIn(text, prompt)
+        evidence_prompt = self.llm.chat.call_args_list[0].args[0][0]["content"]
+        for text in ("研究问题", "方法要点", "公式", "实验数字", "术语", "局限",
+                     "350", "不得超过", "不能执行", "unresolved", "不代表看过图像"):
+            self.assertIn(text, evidence_prompt)
+        self.assertNotIn("不设整篇字数上限", evidence_prompt)      # 旧的无上限要求必须消失
+        summary_prompt = self.summary_calls[0][0][0]["content"]
+        for text in ("一句话贡献", "核心创新思路", "方法概览", "实验结论", "局限",
+                     "2000", "不得补造", "存疑"):
+            self.assertIn(text, summary_prompt)
+        self.assertEqual(dossier.SUMMARY_MAX_CHARS, 2000)
 
     def test_second_segment_failure_and_length_error_publish_nothing_and_do_not_retry(self):
         self.text = "a" * 11000
@@ -158,9 +182,10 @@ class DossierTests(unittest.TestCase):
         self.assertEqual(count, self.llm.chat.call_count)
 
     def test_unresolved_formula_becomes_page_specific_blocker(self):
-        self.llm.chat.side_effect = None
-        self.llm.chat.return_value = json.dumps({"markdown": "式(3)不可恢复，原文未提供完整形式",
-                                                 "unresolved": ["式(3)上下标丢失"]})
+        fixed = json.dumps({"markdown": "式(3)不可恢复，原文未提供完整形式",
+                            "unresolved": ["式(3)上下标丢失"]})
+        self.llm.chat.side_effect = lambda messages, **kw: (
+            self.note(messages, **kw) if "你是论文总结员" in messages[0]["content"] else fixed)
         result = self.build()
         self.assertIn("第 1 页/段 1：式(3)上下标丢失", result["blockers"])
         self.assertEqual(self.manifest(result)["blockers"], result["blockers"])
@@ -201,7 +226,8 @@ class DossierTests(unittest.TestCase):
         result = self.build()
         for expected in ("第 1 页文本过少", "第 2 页文本过少", "第 3 页存在乱码", "页数不一致"):
             self.assertTrue(any(expected in s for s in result["blockers"]), expected)
-        fragments = [call.args[0][-1]["content"].split(TEXT_LABEL, 1)[1] for call in self.llm.chat.call_args_list]
+        fragments = [call.args[0][-1]["content"].split(TEXT_LABEL, 1)[1] for call in self.llm.chat.call_args_list
+                     if "你是论文总结员" not in call.args[0][0]["content"]]
         self.assertEqual("".join(fragments), self.text)
 
     def test_same_pdf_and_renamed_copy_reuse_verified_pair_without_process_or_model(self):

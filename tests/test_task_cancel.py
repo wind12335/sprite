@@ -42,6 +42,8 @@ class SlowLlm:
         with self.lock:
             self.calls += 1
         time.sleep(self.delay)
+        if messages and messages[0].get("role") == "system" and "你是论文总结员" in messages[0]["content"]:
+            return "# 总结\n\n" + "这是合成的全文总结内容，仅用于离线测试。" * 60   # 满足总结字数预算
         return self.answer
 
 
@@ -82,14 +84,20 @@ class CancelTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self._services = []
         (self.root / "data/reports").mkdir(parents=True)
         (self.root / "data/papers/absorbed").mkdir(parents=True)
 
     def tearDown(self):
+        # 工作线程可能仍在写库：先等它结束并关闭服务，再删临时目录（否则 teardown 与线程竞争）
+        for service in self._services:
+            service.close()
         self._tmp.cleanup()
 
     def _service(self, **kw):
-        return _Service(self.root, **kw)
+        service = _Service(self.root, **kw)
+        self._services.append(service)
+        return service
 
     # ── 接口语义 ─────────────────────────────────────────────
     def test_queued_task_cancel_marks_failed_without_running(self):

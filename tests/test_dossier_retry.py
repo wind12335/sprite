@@ -98,6 +98,8 @@ class _Flaky:
         self.good, self.bad, self.calls, self.regenerated = good, bad, 0, 0
     def chat(self, messages, max_tokens=400, retries=2):
         self.calls += 1
+        if messages and messages[0].get("role") == "system" and "你是论文总结员" in messages[0]["content"]:
+            return "# 总结\n\n" + "这是合成的全文总结内容，仅用于离线测试。" * 60
         if self.calls == 1:
             return self.bad
         if self.calls == 2:

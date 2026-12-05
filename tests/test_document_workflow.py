@@ -26,6 +26,9 @@ class FakeLLM:
         self.calls.append((messages, kwargs))
         if self.effect:
             self.effect()
+        if messages[0].get("role") == "system" and "你是论文总结员" in messages[0]["content"]:
+            # 论文全文总结调用：返回满足 1200～2000 字符预算的合成正文
+            return "# Fake paper summary\n\n" + "合成的论文全文总结，仅用于离线测试。" * 70
         text = messages[-1]["content"]
         facts = list(dict.fromkeys(re.findall(r"FACT_[A-Z0-9_]+", text)))
         names = list(dict.fromkeys(re.findall(r"【文件：([^】]+)】", text)))
@@ -34,6 +37,9 @@ class FakeLLM:
     @property
     def prompts(self):
         return [messages[-1]["content"] for messages, _ in self.calls]
+
+
+CALLS_PER_ONE_PAGE_PAPER = 2   # 1 次逐页证据笔记 + 1 次全文总结（单页PDF）
 
 
 class WorkflowTests(unittest.TestCase):
@@ -89,8 +95,12 @@ class WorkflowTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, code if command[0] == "pdftotext" else 0,
                                                outputs[command[0]], "simulated error")
         self.process.side_effect = run
-        self.llm.chat = lambda messages, **kwargs: json.dumps({
-            "markdown": FakeLLM.chat(self.llm, messages, **kwargs), "unresolved": []})
+        def chat(messages, **kwargs):
+            answer = FakeLLM.chat(self.llm, messages, **kwargs)
+            if "你是论文总结员" in messages[0]["content"]:
+                return answer                      # 全文总结调用返回 markdown 本体，不包 JSON
+            return json.dumps({"markdown": answer, "unresolved": []})
+        self.llm.chat = chat
 
     def daily(self, prune=False):
         main.cmd_daily_digest(argparse.Namespace(date=self.today, prune=prune))
@@ -269,7 +279,7 @@ class WorkflowTests(unittest.TestCase):
         second = self.pdf(content=b"%PDF-second")
         self.extracted("FACT_SECOND")
         main.cmd_paper(argparse.Namespace(files=[str(second)]))
-        self.assertEqual(len(self.llm.calls), 2)
+        self.assertEqual(len(self.llm.calls), 2 * CALLS_PER_ONE_PAGE_PAPER)
         self.assertEqual(len(workflow.original_reports(self.reports)), 2)
         originals = list((self.papers / "absorbed").glob("*.pdf"))
         self.assertEqual({p.read_bytes() for p in originals}, {b"%PDF-first", b"%PDF-second"})
@@ -277,7 +287,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("sprite-paper-source:", note.read_text(encoding="utf-8"))
         renamed = self.pdf("renamed.pdf", b"%PDF-first")
         main.cmd_paper(argparse.Namespace(files=[str(renamed)]))
-        self.assertEqual(len(self.llm.calls), 2)
+        self.assertEqual(len(self.llm.calls), 2 * CALLS_PER_ONE_PAGE_PAPER)   # 改名同内容：复用，不再调用模型
         self.assertEqual(self.process.call_count, 6)
         self.assertFalse(renamed.exists())
         self.assertEqual(self.sync.call_count, 3)  # Reuse still repairs/retries sync.
@@ -289,7 +299,7 @@ class WorkflowTests(unittest.TestCase):
         before = old.read_bytes()
         self.extracted()
         main.cmd_paper(argparse.Namespace(files=[str(pdf)]))
-        self.assertEqual(len(self.llm.calls), 1)
+        self.assertEqual(len(self.llm.calls), CALLS_PER_ONE_PAGE_PAPER)
         self.assertEqual(old.read_bytes(), before)
         self.assertEqual(len(list(self.reports.glob("*.dossier.json"))), 1)
 
@@ -300,14 +310,15 @@ class WorkflowTests(unittest.TestCase):
         pdf = self.pdf()
         self.extracted()
         main.cmd_paper(argparse.Namespace(files=[str(pdf)]))
-        self.assertEqual(len(self.llm.calls), 1)
+        self.assertEqual(len(self.llm.calls), CALLS_PER_ONE_PAGE_PAPER)
         self.assertEqual(old.read_bytes(), before)
         again = self.pdf()
         main.cmd_paper(argparse.Namespace(files=[str(again)]))
-        self.assertEqual(len(self.llm.calls), 1)  # Only the verified dossier is reusable.
+        # 同内容再来：复用已校验的详细稿，模型调用数不增加（证据与总结都不重跑）
+        self.assertEqual(len(self.llm.calls), CALLS_PER_ONE_PAGE_PAPER)
         different = self.pdf(content=b"%PDF-different")
         main.cmd_paper(argparse.Namespace(files=[str(different)]))
-        self.assertEqual(len(self.llm.calls), 2)
+        self.assertEqual(len(self.llm.calls), 2 * CALLS_PER_ONE_PAGE_PAPER)
 
     def test_shelve_preserves_every_copy_and_external_originals(self):
         for _ in range(3):
@@ -386,8 +397,8 @@ class WorkflowTests(unittest.TestCase):
             main.cmd_paper(argparse.Namespace(files=[str(self.papers / "missing.pdf"), str(blocked), str(good)]))
         self.assertEqual(caught.exception.code, 1)
         self.assertTrue(blocked.exists())
-        self.assertFalse(good.exists())
-        self.assertEqual(len(self.llm.calls), 2)
+        self.assertFalse(good.exists())           # 成功且无阻断 → 已归档离开待处理目录
+        self.assertEqual(len(self.llm.calls), 2 * CALLS_PER_ONE_PAGE_PAPER)
         self.assertEqual(self.sync.call_count, 2)
         self.assertEqual((self.papers / "absorbed/good.pdf").read_bytes(), b"%PDF-good")
 
