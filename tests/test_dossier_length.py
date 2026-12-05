@@ -160,7 +160,7 @@ class LengthLimitTests(Dossier, unittest.TestCase):
         self.assertEqual(len(self.summary_calls), 2)
         report = Path(result["path"]).read_text(encoding="utf-8")
         body = report.split("\n## 覆盖边界与待核对项", 1)[0]
-        body = body.split("-->\n", 1)[1] if "-->\n" in body else body
+        body = body.rsplit("-->\n", 1)[1] if "-->\n" in body else body   # 最后一条注释（元数据）之后才是总结
         self.assertLessEqual(_count(body), dossier.SUMMARY_MAX_CHARS)
         self.assertIn(GOOD_SUMMARY.strip(), report)              # 发布的是重写后的合格版本
         self.assertNotIn("内容内容内容内容内容", report)          # 超长版本没有以截断形式混入
@@ -260,7 +260,7 @@ class LengthLimitTests(Dossier, unittest.TestCase):
             self.assertEqual(_count(note), dossier.EVIDENCE_MAX_CHARS)   # 恰好等于上限，且未被截断
         # 正文（总结）在元数据注释之后、"覆盖边界"之前，必须落在总结预算内
         body = report.split("\n## 覆盖边界与待核对项", 1)[0]
-        body = body.split("-->\n", 1)[1] if "-->\n" in body else body
+        body = body.rsplit("-->\n", 1)[1] if "-->\n" in body else body   # 最后一条注释（元数据）之后才是总结
         self.assertLessEqual(_count(body), dossier.SUMMARY_MAX_CHARS)
 
 
