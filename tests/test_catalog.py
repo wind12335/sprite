@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from sprite.mind.catalog import Catalog, metadata, source_ids
+from sprite.mind.catalog import CHUNKER_VERSION, Catalog, metadata, source_ids, split_sections
 from sprite.mind.knowledge import Knowledge, archive_reports
 
 
@@ -200,6 +200,32 @@ class CatalogTests(unittest.TestCase):
         self.assertNotEqual(old["content_hash"], new["content_hash"])
         self.assertFalse(self.catalog.ranked_chunks("oldword"))
         self.assertEqual(self.catalog.ranked_chunks("newword")[0]["doc_id"], old["id"])
+
+    def test_chunker_upgrade_resplits_unchanged_files_once_and_keeps_identity(self):
+        path = self.write("note.md", "# Note\n\n<!-- stalechunkneedle -->\n\nCUDA " + "body content " * 20)
+        content = path.read_bytes()
+        doc = self.catalog.documents()[0]
+        self.catalog.set_pinned(doc["id"], True)
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            # 模拟旧分块规则留下的索引：注释被当成正文，且记录的是旧版本号
+            with conn:
+                conn.execute("UPDATE catalog_meta SET value='1' WHERE key='chunker_version'")
+                conn.execute("UPDATE chunks SET text = text || ' stalechunkneedle', tokens = tokens || ' stalechunkneedle'")
+        reopened = Catalog(self.root, self.db_path)
+        with patch("sprite.mind.catalog.split_sections", wraps=split_sections) as split:
+            self.assertFalse(reopened.ranked_chunks("stalechunkneedle"))   # 文件没变，索引也按新规则重建
+            self.assertTrue(reopened.ranked_chunks("body content"))
+            self.assertEqual(split.call_count, 1)
+            split.reset_mock()
+            reopened.refresh()
+            reopened.ranked_chunks("body content")
+            self.assertEqual(split.call_count, 0)                          # 只重建这一次
+        after = reopened.document(doc["id"])
+        self.assertEqual((after["path"], after["pinned"]), ("note.md", True))
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            stored = conn.execute("SELECT value FROM catalog_meta WHERE key='chunker_version'").fetchone()[0]
+        self.assertEqual(stored, CHUNKER_VERSION)
+        self.assertEqual(path.read_bytes(), content)                       # 只重建索引，不改报告文件
 
     def test_touch_only_does_not_reindex(self):
         path = self.write("note.md", "# Note\nCUDA")

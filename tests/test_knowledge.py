@@ -74,7 +74,12 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("ContextNeedle", context)
 
     def test_heading_forms_and_code_fences(self):
-        text = "Paper title\n===========\n\nAbstract:\nEnglish summary.\n\n### 深层标题\n细节。\n\n**结论**\n完整结论。\n```python\n# not a heading\nprint(1)\n```\nFinalTail."
+        # 每节都给出足够长的正文：内容太少的节会被并入相邻节（见 test_thin_sections_merge_into_the_next_chunk）
+        text = ("Paper title\n===========\n" + "Setext body text. " * 6
+                + "\n\nAbstract:\n" + "English summary. " * 5
+                + "\n\n### 深层标题\n" + "细节内容说明。" * 10
+                + "\n\n**结论**\n" + "完整结论内容。" * 10
+                + "\n```python\n# not a heading\nprint(1)\n```\nFinalTail.")
         chunks = self.kb._split_sections(text)
         titles = [title for title, _ in chunks]
         self.assertIn("Paper title", titles)
@@ -83,6 +88,56 @@ class KnowledgeTests(unittest.TestCase):
         self.assertIn("结论", titles)
         self.assertNotIn("not a heading", titles)
         self.assertIn("FinalTail", chunks[-1][1])
+
+    def test_comments_and_anchors_are_not_indexed_but_code_fences_are(self):
+        text = ("# 论文总结：2610.12345\n\n<!-- sprite-paper-source: {\"sha256\": \"sourceneedle\"} -->\n\n"
+                "## 方法\n\n<a id=\"p0001-s0001\"></a>\n\n"
+                "<!-- sprite-dossier-segment: {\"output_sha256\": \"segmentneedle\"} -->\n"
+                + "正文里讲清了路由机制的来龙去脉与适用边界条件。" * 3
+                + "\n\n## 代码\n```html\n<!-- fenceneedle -->\n```\n")
+        self.write("paper_2610.12345_dossier.md", text)
+        chunks = self.kb._split_sections(text)
+        self.assertTrue(all("sourceneedle" not in chunk and "segmentneedle" not in chunk for _, chunk in chunks))
+        self.assertTrue(any("fenceneedle" in chunk for _, chunk in chunks))       # 代码围栏内的注释是正文
+        self.assertFalse(self.kb.search("segmentneedle"))
+        self.assertFalse(self.kb.search("sourceneedle"))
+        self.assertTrue(self.kb.search("fenceneedle"))
+        self.assertIn("路由机制", self.kb.search("路由机制", k=1)[0]["text"])
+
+    def test_thin_sections_merge_into_the_next_chunk(self):
+        text = ("# 论文总结：2610.12345\n\n> 文件：2610.12345.pdf\n\n## 一句话贡献\n" + "提出了一种路由机制。" * 8
+                + "\n\n## 核心原理\n\n### 逐层路由\n" + "每一层独立决策走缓存还是走压缩状态。" * 6
+                + "\n\n## 实验结论\n" + "主结果与消融数字见下。" * 8 + "\n\n## 存疑\n无明显矛盾。\n")
+        chunks = self.kb._split_sections(text)
+        self.assertEqual([title for title, _ in chunks], ["一句话贡献", "逐层路由", "实验结论"])
+        self.assertTrue(chunks[0][1].startswith("# 论文总结：2610.12345"))    # 标题行并入第一节，内容不丢
+        self.assertIn("## 核心原理", chunks[1][1])                            # 只有标题的节并入下一个有内容的节
+        self.assertIn("无明显矛盾", chunks[-1][1])                            # 文档末尾的薄节并入上一块
+        self.assertTrue(all(len("".join(chunk.split())) >= 60 for _, chunk in chunks))
+
+    def test_document_with_only_thin_content_stays_searchable(self):
+        self.write("small.md", "# Note\nHi thinneedle.")
+        self.write("comments_only.md", "<!-- {\"sha256\": \"onlyneedle\"} -->\n")
+        self.write("empty.md", "")
+        self.assertEqual(self.kb.stats()["documents"], 3)
+        hit = self.kb.search("thinneedle", k=1)[0]                           # 整篇都很短：合成一块，不能丢
+        self.assertEqual((hit["file"], hit["section"]), ("small.md", "Note"))
+        self.assertFalse(self.kb.search("onlyneedle"))                       # 只有注释的文档仍入册，但注释不索引
+        self.assertEqual(len(self.kb.documents("comments_only")), 1)
+
+    def test_named_source_returns_the_summary_first(self):
+        text = ("# 论文总结：2610.12345\n\n> 文件：2610.12345.pdf\n\n"
+                "<!-- sprite-dossier-metadata: {\"pdf_sha256\": \"metadataneedle\", \"blockers\": [\"待核对\"]} -->\n\n"
+                "## 一句话贡献\n" + "首个把路由机制用于该问题的方法headlineneedle。" * 4
+                + "\n\n## 实验结论\n" + "实验结论needle：主结果领先基线。" * 6
+                + "\n\n## 第 2 页 · 第 1 段\n\n<!-- sprite-dossier-segment: {\"id\": \"p0002-s0001\"} -->\n"
+                "本页仅印有 arXiv 编号与页脚。\n")
+        self.write("paper_2610.12345_dossier.md", text)
+        hits = self.kb.search("2610.12345 这篇论文讲了什么", k=2)
+        self.assertEqual([hit["section"] for hit in hits], ["一句话贡献", "实验结论"])
+        self.assertIn("headlineneedle", hits[0]["text"])
+        self.assertTrue(all("metadataneedle" not in hit["text"] and "<!--" not in hit["text"] for hit in hits))
+        self.assertIn("实验结论", [hit["section"] for hit in self.kb.search("2610.12345 的实验结论", k=2)])
 
     def test_archive_recall_and_relative_exclusion(self):
         self.write("root.md", "# Root\nCUDA kernel.")

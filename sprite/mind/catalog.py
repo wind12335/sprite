@@ -16,6 +16,10 @@ _WORD = re.compile(r"[^\W_]+(?:[./_+-][^\W_]+)*", re.UNICODE)
 _BV = re.compile(r"(?<![a-z0-9])(BV[a-z0-9]{10})(?![a-z0-9])", re.I)
 _ARXIV = re.compile(r"(?<![a-z0-9])(\d{4}\.\d{4,5}(?:v\d+)?)(?![a-z0-9])", re.I)
 _OLD_ARXIV = re.compile(r"(?<![a-z0-9])([a-z]+(?:[.-][a-z]+)*[/_]\d{7}(?:v\d+)?)(?![a-z0-9])", re.I)
+# 不是正文的结构行：单行 HTML 注释（详细稿的哈希清单）与空锚点
+_NON_CONTENT = re.compile(r'<!--.*-->|<a (?:id|name)="[^"]*"></a>')
+MIN_SECTION_CHARS = 60     # 少于这么多正文字符的节不单独成块
+CHUNKER_VERSION = "2"      # 分块规则版本：改动 split_sections 后递增，已有台账下次刷新时整库重新分块
 
 
 def tokens(text: str) -> list[str]:
@@ -119,9 +123,37 @@ def _windows(body: str, maximum: int = 1200, minimum: int = 800, overlap: int = 
         start = low + match.end() if match else low
 
 
+def _merge_thin(sections: list[tuple[str, str, int]]) -> list[tuple[str, str]]:
+    """把几乎没有正文的节并入相邻节。
+
+    只有标题、只有文件名或近乎空白的页笔记若单独成块，又短又没有信息，却会凭标题词
+    排在真正有内容的块前面（BM25 偏爱短块）。并入下一节；文档末尾的并入上一节。
+    """
+    merged: list[list] = []
+    pending: list[str] = []
+    for title, body, size in sections:
+        if size < MIN_SECTION_CHARS:
+            pending.append(body)
+        else:
+            merged.append([title, "".join(pending) + body])
+            pending = []
+    if pending:
+        if merged:
+            merged[-1][1] += "".join(pending)
+        elif "".join(pending).strip():
+            # 整篇都不足一个块：合成一块，内容不能丢
+            merged.append([sections[0][0], "".join(pending)])
+    return [(title, body) for title, body in merged]
+
+
 def split_sections(raw: str) -> list[tuple[str, str]]:
-    sections, lines, title = [], [], "开头"
-    fence = ""
+    """按标题切节，把几乎没有正文的节并入相邻节，再按窗口切块。
+
+    索引只收录正文：HTML 注释（详细稿里的哈希清单）与空锚点不进入分块，
+    代码围栏内的同类文本仍算正文。
+    """
+    sections: list[tuple[str, str, int]] = []
+    title, lines, size, fence = "开头", [], 0, ""
     raw_lines = raw.strip().splitlines(keepends=True)
     for i, line in enumerate(raw_lines):
         stripped = line.strip()
@@ -132,6 +164,9 @@ def split_sections(raw: str) -> list[tuple[str, str]]:
             elif marker.group(1)[0] == fence:
                 fence = ""
             lines.append(line)
+            size += len("".join(stripped.split()))
+            continue
+        if not fence and _NON_CONTENT.fullmatch(stripped):
             continue
         heading = None
         if not fence:
@@ -145,12 +180,15 @@ def split_sections(raw: str) -> list[tuple[str, str]]:
                 heading = stripped
         if heading:
             if lines:
-                sections.append((title, "".join(lines)))
-            title, lines = _clean_title(heading), []
+                sections.append((title, "".join(lines), size))
+            title, lines, size = _clean_title(heading), [], 0
+            lines.append(line)
+            continue
         lines.append(line)
+        size += len("".join(stripped.split()))
     if lines:
-        sections.append((title, "".join(lines)))
-    return [(title, chunk) for title, body in sections for chunk in _windows(body)]
+        sections.append((title, "".join(lines), size))
+    return [(section, chunk) for section, body in _merge_thin(sections) for chunk in _windows(body)]
 
 
 def relative_name(value: str) -> str:
@@ -253,14 +291,18 @@ class Catalog:
                 with self._connection() as conn:
                     conn.execute("BEGIN")
                     revision = conn.execute("SELECT value FROM catalog_meta WHERE key='revision'").fetchone()[0]
+                    stored = conn.execute("SELECT value FROM catalog_meta WHERE key='chunker_version'").fetchone()
                     old = [dict(row) for row in conn.execute("SELECT * FROM documents")]
                     conn.commit()
+                # 旧分块规则留下的索引（或从未记录过版本）：文件没变也要整库重新分块一次
+                resplit = stored is None or stored[0] != CHUNKER_VERSION
                 by_path = {row["relative_path"]: row for row in old if row["present"]}
                 used = {by_path[path]["doc_id"] for path in stamp if path in by_path}
                 prepared, unstable = [], False
                 for path, signature in stamp.items():
                     previous = by_path.get(path)
-                    if previous and tuple(previous[key] for key in ("mtime_ns", "size_bytes", "ctime_ns", "inode", "device")) == signature:
+                    if (previous and not resplit
+                            and tuple(previous[key] for key in ("mtime_ns", "size_bytes", "ctime_ns", "inode", "device")) == signature):
                         info = {key: previous[key] for key in ("source_id", "kind", "title", "content_hash")}
                         raw = None
                     else:
@@ -326,7 +368,7 @@ class Catalog:
                                ctime_ns=signature[2], inode=signature[3], device=signature[4], archived=int(path.startswith("archive/")), present=1)
                     if not previous or any(previous[key] != value for key, value in row.items()):
                         changes.append(row)
-                    if not previous or previous["content_hash"] != info["content_hash"] or previous["title"] != info["title"] or previous["source_id"] != info["source_id"]:
+                    if not previous or resplit or previous["content_hash"] != info["content_hash"] or previous["title"] != info["title"] or previous["source_id"] != info["source_id"]:
                         if raw is None:
                             raw = (self.report_dir / path).read_text(encoding="utf-8-sig", errors="replace")
                         chunks[doc_id] = [(i, section, text, " ".join(tokens(info["title"] + " " + info["source_id"] + " " + section)), " ".join(tokens(text)))
@@ -349,8 +391,11 @@ class Catalog:
                         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
                         conn.executemany("INSERT INTO chunks(doc_id, ordinal, section, text, title_tokens, tokens) VALUES (?, ?, ?, ?, ?, ?)",
                                          [(doc_id, *value) for value in values])
-                    if changes or removed:
+                    if changes or removed or resplit:
                         conn.execute("UPDATE catalog_meta SET value=CAST(value AS INTEGER)+1 WHERE key='revision'")
+                    if resplit:
+                        conn.execute("INSERT INTO catalog_meta(key, value) VALUES ('chunker_version', ?) "
+                                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (CHUNKER_VERSION,))
                     conn.commit()
                 self._stamp = stamp
                 return
